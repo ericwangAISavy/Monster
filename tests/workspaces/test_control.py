@@ -169,7 +169,7 @@ def test_unpaired_wrong_identity_and_expiry_never_reach_handler(tmp_path, fault)
         b"{}",
         b"\xff",
         b"[" * 32 + b"0" + b"]" * 32,
-        b"{" + b"x" * 70000 + b"}",
+        pytest.param(b"{" + b"x" * 70000 + b"}", id="oversized-frame"),
         b'{"a":1,"a":2}',
         b'{"a":NaN}',
     ],

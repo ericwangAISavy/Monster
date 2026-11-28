@@ -167,12 +167,14 @@ import asyncio, socket, sys, time
 from pathlib import Path
 # Fails if SDK tracing or orchestration attempts an external connection.
 def forbidden(*args, **kwargs): raise AssertionError('network forbidden')
-socket.socket.connect = forbidden
-socket.socket.connect_ex = forbidden
-from monster.mission.contracts import Mission, Subtask
-from monster.mission.coordinator import MissionCoordinator
-from monster.mission.runner import FakeGuiSubtaskRunner
 async def main():
+    # Windows asyncio opens an internal socket pair while creating the event loop.
+    socket.socket.connect = forbidden
+    socket.socket.connect_ex = forbidden
+    from monster.mission.contracts import Mission, Subtask
+    from monster.mission.coordinator import MissionCoordinator
+    from monster.mission.runner import FakeGuiSubtaskRunner
+
     async with MissionCoordinator(Path(sys.argv[1]),FakeGuiSubtaskRunner({'s0':'malformed'})) as c:
         s = await c.start(Mission(mission_id='privacy',objective_ref='demo',authorized=True,
             deadline_utc=time.time()+60,subtasks=[Subtask(subtask_id='s0',objective_ref='g',

@@ -189,7 +189,7 @@ def test_p5_width_limit_and_uncovered_criterion():
         '{"schema_version":1,"schema_version":1}',
         '{"value":NaN}',
         "[" * 32 + "0" + "]" * 32,
-        '{"x":"' + "a" * 33000 + '"}',
+        pytest.param('{"x":"' + "a" * 33000 + '"}', id="oversized-response"),
     ],
 )
 def test_p5_malformed_depth_bytes_nonfinite_duplicate_fields(raw):
