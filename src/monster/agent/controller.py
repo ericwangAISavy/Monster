@@ -1,6 +1,7 @@
 """Experimental visual loop with configurable step review and human-confirmed completion."""
 
 import json
+import re
 from pathlib import Path
 import time
 import uuid
@@ -34,6 +35,7 @@ from monster.agent.validation import (
     validate_proposal_intent,
     window_close_requested,
 )
+from monster.context.secrets import Secrets
 from monster.lifecycle import State, TaskController
 from monster.providers.jobs import ProviderJobs
 from monster.providers.claude_code import provider_for
@@ -58,9 +60,18 @@ BATCH_STEP_DELAY_MS = 300  # Between keyboard follow-ups (Start search, address 
 SETTLE_FIRST_MS = 150
 SETTLE_INTERVAL_MS = 150
 SETTLE_MAX_S = 1.5
+LAUNCH_SETTLE_MAX_S = 6.0  # After launching an app, wait this long for its window.
 MAX_CONSECUTIVE_FAILED_SUBTASKS = 3
 ORCHESTRATION_RETRIES = 2  # Re-ask after an invalid orchestrator reply before stopping.
 CONTEXT_CHARS = 6000  # Context handed to one subtask's planning calls.
+# Jev's screen answers: at least YES reads as yes, at most NO as no, between is unsettled.
+JEV_YES, JEV_NO = 0.7, 0.3
+# Tasks whose result is information to report need the orchestrator's written answer.
+INFORMATION_TASK = re.compile(
+    r"(?i)\b(check|read|look up|lookup|find out|what|which|how many|how much|tell me|"
+    r"report|summari[sz]e|list|show me|get me|search for)\b")
+CAPTURE_RETRIES = 2  # A failed screen capture is retried this many times...
+CAPTURE_RETRY_MS = 500  # ...after this pause, before the task fails.
 SHORT_TEXT_CHARS = 2500  # A project text this short is passed whole, not searched.
 SHORT_TEXT_BUDGET = 4000  # At most this much whole short text per subtask.
 UNCERTAIN_REVIEW = "The model is uncertain about this action's target or effect."
@@ -117,6 +128,7 @@ class SupervisedController(TaskController):
         self.cleanup_blocked = False
         self.failed_actions = []
         self.inserted_text = set()
+        self.typed_since_click = set()
         self.launch_query_pending = None
         self.launch_activation_attempted = False
         self.launch_reconciliations = 0
@@ -164,6 +176,7 @@ class SupervisedController(TaskController):
         self.context_store = None
         self.context_bundle_id = None
         self.context_projects = []
+        self.secrets = Secrets()  # Stored passwords: models see placeholders only.
         self.settle_prev = None
         self.settle_started = 0.0
         self.plan = None
@@ -220,6 +233,7 @@ class SupervisedController(TaskController):
         self.orchestration_retries = 0
         self.orchestration_note = None
         self.context_projects = []
+        self.secrets.clear()
         self.plan = None
         self.plan_index = 0
         self.subtask_results = []
@@ -243,6 +257,7 @@ class SupervisedController(TaskController):
         self.history = []
         self.failed_actions = []
         self.inserted_text = set()
+        self.typed_since_click = set()
         self.launch_query_pending = None
         self.launch_activation_attempted = False
         self.launch_reconciliations = 0
@@ -266,6 +281,10 @@ class SupervisedController(TaskController):
         self.completion_recheck = self.completion_recheck_used = False
         self.drawing_target_retries = 0
         self.stale = 0
+        self.launch_from = self.last_dispatched = None
+        self.screen_check_due = False
+        self.screen_check_observation = None
+        self.jev_job = self.jev_for = self.jev_step_ok = None
         self.unverified = None
         self.canvas_cache = None
         self.batch = []
@@ -394,13 +413,15 @@ class SupervisedController(TaskController):
             return None, []
         overview = {}
         projects = store.catalog()
+        self._collect_secrets([p["id"] for p in projects])
+        redact = self.secrets.redact
         if self.context_projects:
             projects = [p for p in projects if p["id"] in self.context_projects]
         if projects:
             key = "selected_projects" if self.context_projects else "projects"
             overview[key] = [
-                {"id": p["id"], "name": p["name"], "instructions": p["instructions"][:400],
-                 "files": [{"name": f["name"], "kind": f["kind"], "summary": f["summary"][:160]}
+                {"id": p["id"], "name": p["name"], "instructions": redact(p["instructions"][:400]),
+                 "files": [{"name": f["name"], "kind": f["kind"], "summary": redact(f["summary"][:160])}
                            for f in p["files"][:15]]}
                 for p in projects[:20]]
             if self.context_projects:
@@ -410,15 +431,28 @@ class SupervisedController(TaskController):
         temporary, images = [], []
         for document in self._bundle_documents():
             entry = {"name": document["name"], "kind": document["kind"],
-                     "summary": document["summary"][:160]}
+                     "summary": redact(document["summary"][:160])}
             if document["kind"] in {"text", "file"}:
-                entry["text"] = (store.document_text(document["id"]) or "")[:1500]
+                entry["text"] = redact((store.document_text(document["id"]) or "")[:1500])
             temporary.append(entry)
             if document["kind"] == "image" and len(images) < 2:
                 images.append(self._document_image(document))
         if temporary:
             overview["temporary"] = temporary
+        if overview and self.secrets.note():
+            overview["stored_password"] = self.secrets.note()
         return (overview or None), [image for image in images if image]
+
+    def _collect_secrets(self, project_ids=None):
+        """Learn stored passwords before any text reaches a model (so search snippets that
+        cut a password line are redacted too)."""
+        store = self.context_store
+        documents = self._bundle_documents()
+        for project_id in project_ids if project_ids is not None else self.context_projects:
+            documents += store.documents(project_id=project_id)
+        for document in documents:
+            if document["kind"] in {"text", "file"}:
+                self.secrets.collect(store.document_text(document["id"]) or "")
 
     def _short_project_texts(self):
         """Full text of the chosen projects' short documents (answer sheets, notes)."""
@@ -432,7 +466,7 @@ class SupervisedController(TaskController):
                     continue
                 text = (store.document_text(document["id"]) or "").strip()
                 if text and len(text) <= SHORT_TEXT_CHARS and len(text) <= budget:
-                    result.append({"name": document["name"], "text": text})
+                    result.append({"name": document["name"], "text": self.secrets.redact(text)})
                     budget -= len(text)
         return result
 
@@ -449,6 +483,7 @@ class SupervisedController(TaskController):
         if store is None or not (self.context_projects or self.context_bundle_id):
             return {}
         bundle_ids = [self.context_bundle_id] if self.context_bundle_id else []
+        self._collect_secrets()
         parts, images = [], []
         for project in store.list_projects():
             if project["id"] in self.context_projects and project["instructions"].strip():
@@ -475,7 +510,9 @@ class SupervisedController(TaskController):
                 else:
                     text = store.document_text(document["id"]) or ""
                     parts.append("[" + document["name"] + "] " + text[:2500])
-        context_text = "\n".join(parts)[:CONTEXT_CHARS]
+        context_text = self.secrets.redact("\n".join(parts))[:CONTEXT_CHARS]
+        if self.secrets.note():
+            context_text = self.secrets.note() + "\n" + context_text
         uploads = []
         for name, document_id in store.uploadable(project_ids=self.context_projects,
                                                   bundle_ids=bundle_ids)[:8]:
@@ -585,7 +622,7 @@ class SupervisedController(TaskController):
             "checking_target": "target_check", "checking_completion": "verification",
             "checking_drawing_target": "target_check", "checking_launch": "verification",
             "planning": "orchestration", "assessing": "orchestration",
-            "orchestrating": "orchestration",
+            "orchestrating": "orchestration", "screen_check": "verification",
         }[self.phase]
         job = self.jobs.start(operation)
         self._remember_diagnostic_origin(self.model_diagnostic_origins, job)
@@ -693,8 +730,10 @@ class SupervisedController(TaskController):
                 self.close_dispatched = True
             if action["op"] == "click":
                 self.single_click_dispatched = True
+                self.typed_since_click = set()  # Focus may now be in another field.
             if action["op"] == "text":
                 self.inserted_text.add(action_signature(action))
+                self.typed_since_click.add(action_signature(action))
             self.history.append(
                 f"Step {self.actions}: input inserted, not yet visually verified. "
                 f"Action: {json.dumps(action, ensure_ascii=False)}. "
@@ -792,6 +831,7 @@ class SupervisedController(TaskController):
         previous_frame = self.log_frame
         self.log_frame = self.run_diagnostics.observe(observation, self.phase)
         self.timings.finish(("capture", generation), "completed")
+        self.capture_retries = 0
         if self._draft() or (
             window_close_requested(self.instruction) and not self.close_dispatched
         ):
@@ -810,13 +850,25 @@ class SupervisedController(TaskController):
             # Lean: keep looking (no model call) until two frames match, then plan from it.
             previous, self.settle_prev = self.settle_prev, observation
             settled = previous is not None and scene_matches(previous, observation, {"op": "press"})
-            if not settled and time.monotonic() - self.settle_started < SETTLE_MAX_S:
+            last = getattr(self, "last_dispatched", None) or {}
+            launch_from = getattr(self, "launch_from", None)
+            # An app launch commits with ENTER or a click on the Start result: until its
+            # window replaces the one we started from, a still screen is not settled.
+            launching = launch_from is not None and (
+                last.get("op") == "click" or (last.get("op") == "press" and last.get("key") == "ENTER"))
+            waiting = launching and observation.foreground == launch_from
+            limit = LAUNCH_SETTLE_MAX_S if launching else SETTLE_MAX_S
+            if (not settled or waiting) and time.monotonic() - self.settle_started < limit:
                 self._schedule_capture(SETTLE_INTERVAL_MS)
                 return
-            self._record("screen_settled", settled=settled,
+            if launching:
+                self.launch_from = None
+            self._record("screen_settled", settled=settled, launch=launching,
                          waited_s=round(time.monotonic() - self.settle_started, 3))
             self.settle_prev = None
             self.phase = "observing"  # Falls through to planning from this frame.
+            if self._screen_check_wanted():
+                self._start_screen_check(observation)  # Runs alongside the executor call.
         if self.phase == "orchestrating_capture":
             self.observation = observation
             self.phase = "orchestrating"
@@ -989,6 +1041,13 @@ class SupervisedController(TaskController):
     def _model_result(self, job, result, error):
         if self.mission_cancel_event is not None and self.mission_cancel_event.is_set():
             self.cancel()
+            return
+        if job is not None and job == getattr(self, "jev_job", None):
+            self.jev_job = None
+            self.jobs.futures.pop(job, None)
+            self.timings.finish(("model", job), "failed" if error else "completed")
+            if self.active and not self.paused:
+                self._screen_checked(None if error else result, error)
             return
         if job != self.job or not self.active or self.paused:
             self._record("model_result_ignored", source_job=job)
@@ -1341,7 +1400,13 @@ class SupervisedController(TaskController):
                 self.human_confirmed_focus = False
                 self.stale += 1
                 if self.stale > 2:
-                    self.fail("Screen changed repeatedly. Stop and stabilize the test desktop.")
+                    self.fail("Screen changed repeatedly. Stop and stabilize the test desktop.",
+                              recoverable=True)
+                elif self.lean:
+                    self.settle_prev = None
+                    self.settle_started = time.monotonic()
+                    self.phase = "settling"
+                    self._schedule_capture(SETTLE_FIRST_MS)
                 else:
                     self.phase = "observing"
                     self._capture()
@@ -1421,10 +1486,16 @@ class SupervisedController(TaskController):
 
     def _deciding_result(self, result):
         if True:  # Keeps the original block structure for readability of the diff.
+            self._cancel_screen_check()  # Arrived first: Jev's answer is no longer needed.
             if self.unverified is not None:
                 previous, self.unverified = self.unverified, None
                 judged = getattr(result, "previous_step", None)
-                if self.lean and (not judged or judged.get("status") != "succeeded"):
+                jev_ok = self.jev_step_ok if previous is self.jev_for else None
+                self.jev_for = self.jev_step_ok = None
+                if self.lean and jev_ok and (not judged or judged.get("status") != "succeeded"):
+                    self._accept_planner_check(previous, jev_ok)
+                    judged = None
+                elif self.lean and (not judged or judged.get("status") != "succeeded"):
                     if not self._record_executor_judgement(previous, judged):
                         return
                 elif not judged or judged.get("status") != "succeeded":
@@ -1501,7 +1572,7 @@ class SupervisedController(TaskController):
                     return
                 action = result.action
                 if (
-                    action["op"] == "text" and action_signature(action) in self.inserted_text
+                    action["op"] == "text" and action_signature(action) in self.typed_since_click
                 ) or any(equivalent_action(action, failed) for failed in self.failed_actions):
                     self._reject_proposal(
                         "This action already failed or its text was already inserted.", "repeat"
@@ -1658,6 +1729,104 @@ class SupervisedController(TaskController):
             and not window_close_requested(self.instruction)
         )
 
+    # ---- Jev screen check (lean) -------------------------------------------------------
+    def _screen_check_wanted(self):
+        return bool(
+            self.lean and self.plan_active and self.plan
+            and getattr(self, "screen_check_due", False)
+            and self.unverified is not None
+            and (getattr(self, "last_dispatched", None) or {}).get("op") not in {"scroll", "move"}
+            and getattr(self.config, "provider", "") == "router"
+            and (self.plan[self.plan_index].get("done_when") or "").strip())
+
+    def _start_screen_check(self, observation):
+        """One Jev request after an input (about a second), started together with the
+        executor's call: is the subtask done, did the step work, is a human check or an error
+        on screen. Code decides from the answers; Jev never triggers an input itself."""
+        self.screen_check_due = False
+        self.jev_for, self.jev_step_ok = self.unverified, None
+        item = self.plan[self.plan_index]
+        expected = self.unverified.expected_result or None
+        final = self.criteria if (self.criteria and not INFORMATION_TASK.search(self.goal or "")) else None
+        diagnostics, call, step = self.run_diagnostics, self.calls, self.actions
+        png, criterion = observation.png, item["done_when"]
+        job = self.jobs.start(
+            lambda: self._provider(diagnostics, "screen_check", call, step).judge_screen(
+                png, criterion, expected, final))
+        self._remember_diagnostic_origin(self.model_diagnostic_origins, job)
+        self.timings.begin(("model", job), "verification")
+        self._record("model_requested", job=job, operation="screen_check")
+        self.jev_job = job
+
+    def _cancel_screen_check(self):
+        if getattr(self, "jev_job", None) is not None:
+            self.jobs.cancel(self.jev_job)
+            self.timings.finish(("model", self.jev_job), "cancelled")
+            self._record("screen_check", outcome="late")
+            self.jev_job = None
+
+    def _abandon_executor_call(self):
+        """Jev settled the subtask while the executor was still thinking: drop that call."""
+        if self.job is not None and self.phase == "deciding":
+            self.jobs.cancel(self.job)
+            self.timings.finish(("model", self.job), "cancelled")
+            self._record("executor_call_abandoned", job=self.job)
+            self.job = None
+            self.calls = max(0, self.calls - 1)
+
+    def _screen_checked(self, answers, error=None):
+        previous = self.jev_for
+        # Only useful while the executor is still deciding about the same input.
+        if previous is None or previous is not self.unverified or self.phase != "deciding":
+            self._record("screen_check", outcome="late")
+            return
+        if error or not isinstance(answers, dict):
+            self._record("screen_check", outcome="unavailable", content={"error": error})
+            return
+        answers = {k: float(v) for k, v in answers.items()}
+        item = self.plan[self.plan_index]
+        decision = "executor"
+        if answers.get("human_check", 0) >= JEV_YES:
+            self.history.append("Independent screen check: a CAPTCHA or human-verification "
+                                "challenge appears to be on screen.")
+            self._record("human_check_detected", probability=answers["human_check"])
+        if answers.get("criterion", 0) >= JEV_YES and answers.get("human_check", 0) < JEV_YES:
+            decision = "subtask_done"
+        elif answers.get("expected", 0) >= JEV_YES:
+            decision = "step_succeeded"
+        elif answers.get("expected", 1) <= JEV_NO or answers.get("error_shown", 0) >= JEV_YES:
+            decision = "step_doubtful"
+        self._record("screen_check", outcome=decision, content={"answers": answers})
+        if decision == "step_succeeded":
+            # Applied when the executor's reply arrives (its own judgement may be "uncertain").
+            self.jev_step_ok = f"Independent screen check: expected result visible (p={answers['expected']:.2f})."
+            return
+        if decision == "step_doubtful":
+            self.history.append(
+                "Independent screen check: the expected result of the last step is NOT visible"
+                + (" and an error or validation warning is shown" if answers.get("error_shown", 0) >= JEV_YES else "")
+                + ".")
+            return
+        if decision != "subtask_done":
+            return
+        self._abandon_executor_call()
+        self.unverified, self.jev_for = None, None
+        self._accept_planner_check(previous, f"Independent screen check: subtask criterion "
+                                   f"visible (p={answers['criterion']:.2f}).")
+        self.phase = "observing"
+        if (answers.get("task_done", 0) >= JEV_YES and self.criteria
+                and not INFORMATION_TASK.search(self.goal or "")):
+            self._record("task_done_by_screen_check", probability=answers["task_done"])
+            self.completion_summary = "Task criteria visible: " + self.criteria[:300]
+            self.subtask_results.append({"subtask": item["instruction"], "succeeded": True,
+                                         "report": self.completion_summary,
+                                         "success_criterion": item["done_when"]})
+            self._finish_with_answer(self.completion_summary)
+            return
+        self.completion_summary = (f"Done when: {item['done_when'][:200]} — visible "
+                                   f"(p={answers['criterion']:.2f}).")
+        self._subtask_finished(True, self.completion_summary)
+
     def _record_executor_judgement(self, previous, judged):
         """Lean: a step the executor did not see succeed is noted, never re-checked by a
         separate call. Returns False when the subtask has stopped."""
@@ -1698,6 +1867,7 @@ class SupervisedController(TaskController):
         self.history.append(
             f"Step {self.actions} visual verification: succeeded. Evidence: {result.evidence}")
         self.recovery_attempts = self.rejected_proposals = 0
+        self.failed_actions = []
 
     def _ask_completion_confirmation(self, summary):
         self.phase = "confirming"
@@ -1711,6 +1881,10 @@ class SupervisedController(TaskController):
         self.approval_timer.start(60000)
 
     def _dispatch_checked_action(self, action):
+        if action.get("op") == "press" and action.get("key") == "WIN":
+            self.launch_from = self.observation.foreground
+        self.last_dispatched = action
+        self.screen_check_due = True
         self.phase = "executing"
         self.state_changed.emit(State.WORKING)
         self.stage_changed.emit("Acting")
@@ -1723,7 +1897,7 @@ class SupervisedController(TaskController):
                      content={"image_action": self.pending.action, "physical_action": action})
         self.input_job = self._start_input(
             "execute",
-            action,
+            self.secrets.reveal(action),
             self.observation.foreground,
             list(self.observation.displays),
         )
@@ -2051,6 +2225,14 @@ class SupervisedController(TaskController):
     def capture_failed(self, error):
         self._record("capture_failed", content={"error": error})
         self.timings.finish(("capture", self.generation), "failed")
+        # Usually fleeting: the window that an input just opened came to the front during the
+        # capture, or an overlay was still fading. Take the frame again before giving up.
+        if self.active and getattr(self, "capture_retries", 0) < CAPTURE_RETRIES:
+            self.capture_retries = getattr(self, "capture_retries", 0) + 1
+            self._record("capture_retry", attempt=self.capture_retries)
+            self._schedule_capture(CAPTURE_RETRY_MS)
+            return
+        self.capture_retries = 0
         self.fail(error)
 
     def fail(self, message, recoverable=False):
@@ -2102,6 +2284,7 @@ class SupervisedController(TaskController):
         self.timings.begin(("input", self.input_job), "cleanup")
         self.instruction = ""
         self.context_bundle_id = None
+        self.secrets.clear()
         self.observation = self.pending = None
         self.reviewed_proposal = None
         self.draft_target_proposal = None

@@ -19,6 +19,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from monster.agent import live_log
+
 
 def exception_evidence(exc):
     """Project stack locations only, never messages, source lines or locals."""
@@ -163,6 +165,9 @@ class RunDiagnostics:
         self.max_image_bytes = max_image_bytes
         self.image_bytes = self.sequence = self.frame_sequence = 0
         self.events_dropped = self.images_dropped = self.observations_dropped = 0
+        live_log.emit({"run": self.run_id, "event": "run_started",
+                       "instruction": self.instruction,
+                       "provider": self.configuration["provider"]})
 
     @synchronized
     def focus_alias(self, handle):
@@ -179,6 +184,7 @@ class RunDiagnostics:
         }
         if content and not self.content_free:
             event["content"] = deepcopy(content)
+        live_log.emit({"run": self.run_id, **event})
         self.events.append(event)
         if len(self.events) > self.max_events:
             self.events.pop(0)

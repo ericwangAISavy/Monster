@@ -995,10 +995,13 @@ def test_capture_wait_distinguishes_cancel_from_backend_failure(qtbot, cancel):
         if cancel:
             engine.cancel()
         else:
+            # A failed capture is retried twice before the task fails.
+            engine.capture_requested.connect(
+                lambda: engine.capture_failed("Capture backend unavailable"))
             engine.capture_failed("Capture backend unavailable")
-        qtbot.waitUntil(lambda: engine.phase == "idle")
+        qtbot.waitUntil(lambda: engine.phase == "idle", timeout=6000)
         expected = "completed 0, failed 0, cancelled 1" if cancel else (
-            "completed 0, failed 1, cancelled 0"
+            "completed 0, failed 3, cancelled 0"
         )
         assert f"Screenshot capture: {expected}" in engine.failure_diagnostics()
         assert not bridge.executed
@@ -2378,9 +2381,13 @@ def test_activity_outside_the_target_window_does_not_block_the_recheck():
     spinner = _painted((70, 40, 25, 25), foreground_rect=window)  # Right half changed.
     details = {}
     assert scene_matches(before, spinner, action, diagnostics=details)
-    assert details["region"] == "foreground_window"
+    assert details["reason"] == "target_unchanged"
+    # Live content elsewhere inside the target window no longer blocks a click; a change
+    # at the click target does.
     inside = _painted((5, 60, 25, 25), foreground_rect=window)
-    assert not scene_matches(before, inside, action)
+    assert scene_matches(before, inside, action)
+    at_target = _painted((10, 10, 20, 20), foreground_rect=window)
+    assert not scene_matches(before, at_target, action)
     moved = _painted(foreground_rect=Bounds(-90, 0, 50, 100))
     details = {}
     assert not scene_matches(before, moved, action, diagnostics=details)
@@ -2474,3 +2481,32 @@ def test_click_outside_a_busy_front_window_only_needs_its_target_unchanged():
     assert scene_matches(before, after, {"op": "click", "x": 80, "y": 50}, diagnostics=details)
     assert details["reason"] == "target_outside_foreground"
     assert not scene_matches(before, after, {"op": "click", "x": 20, "y": 50})
+
+
+def _painted_full(base, rect_pixels):
+    image = QImage(100, 100, QImage.Format.Format_RGB32)
+    image.fill(QColor("#ffffff"))
+    for px, py in rect_pixels:
+        image.setPixelColor(px, py, QColor("#000000"))
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")
+    return replace(base, png=bytes(data), sha256=hashlib.sha256(bytes(data)).hexdigest())
+
+
+def test_live_content_in_the_target_window_does_not_block_input():
+    # A browser new-tab feed animates much of the window between planning and input. What
+    # the input needs is checked instead: the click target, or the same window in front.
+    before = replace(observation(), foreground_rect=Bounds(-100, 0, 100, 100))
+    feed = _painted_full(before, [(px, py) for px in range(50, 100) for py in range(50, 100)])  # 25%
+    typing = {"op": "text", "text": "kla.example.com"}
+    details = {}
+    assert scene_matches(before, feed, {"op": "click", "x": 10, "y": 10}, diagnostics=details)
+    assert details["reason"] == "target_unchanged"
+    assert scene_matches(before, feed, typing)
+    assert not scene_matches(before, feed, {"op": "click", "x": 75, "y": 75})  # Target changed.
+    other = replace(feed, foreground=88)
+    assert not scene_matches(before, other, typing)  # Another window came to the front.
+    moved = replace(feed, foreground_rect=Bounds(-90, 0, 90, 100))
+    assert not scene_matches(before, moved, typing)

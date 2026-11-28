@@ -105,6 +105,11 @@ class CompanionApp:
             router.SPEND = router.Spend(config_path.with_name("paid_spend.json"))
         except Exception:  # noqa: BLE001 - Spending then counts in memory only.
             pass
+        try:
+            from monster.agent import live_log
+            live_log.SINK = live_log.LiveLog(config_path.with_name("logs") / "live.jsonl")
+        except Exception:  # noqa: BLE001 - The live console view is optional.
+            pass
         self.context_reaper = QTimer()
         self.context_reaper.setInterval(3600 * 1000)
         self.context_reaper.timeout.connect(

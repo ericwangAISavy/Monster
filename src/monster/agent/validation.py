@@ -267,6 +267,14 @@ def scene_matches(before, after, action, *, diagnostics=None):
             # The click lands on another window (for example a document behind a busy chat
             # app): the unchanged target patch above is what matters, not the front window.
             return finish(True, "target_outside_foreground", patch_checked=True)
+        # Live content inside the target window (a browser's new-tab feed, animated tiles,
+        # a blinking caret) keeps changing between planning and input, by any amount. What
+        # the input depends on is checked instead: the click target patch above, unchanged,
+        # or for keyboard input the same window still in front at the same place.
+        if x is not None:
+            return finish(True, "target_unchanged", patch_checked=True)
+        if action.get("op") in {"text", "press", "chord"}:
+            return finish(True, "same_foreground_window")
         if window.width() >= 8 and window.height() >= 8:
             old, new = old.copy(window), new.copy(window)
             region_name = "foreground_window"

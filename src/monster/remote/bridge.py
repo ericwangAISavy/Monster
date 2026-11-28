@@ -34,6 +34,7 @@ KEY_EVENTS = frozenset({
     "orchestration_requested", "orchestration_result", "orchestration_retry",
     "context_projects_chosen",
     "context_fetched", "screen_settled", "batch_planned", "batch_step",
+    "screen_check", "human_check_detected", "task_done_by_screen_check",
 })
 
 

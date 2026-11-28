@@ -1,6 +1,7 @@
 """Lean pipeline: the orchestrator gives one subtask at a time and is the independent check;
 the executor makes one model call per step that also judges the previous step."""
 
+import asyncio
 from dataclasses import replace
 
 from test_supervised import controller, observation
@@ -189,3 +190,246 @@ def test_orchestrator_replies_from_local_models_are_normalised():
     done = parse_next({**base, "status": "done", "next_subtask": "N/A", "success_criterion": "",
                        "answer": "3 bidders"})
     assert done["next_subtask"] == "" and done["status"] == "done"
+
+
+def test_a_failed_capture_is_retried_before_the_task_fails(qtbot):
+    engine, bridge, _, calls = lean(
+        [click(10), Decision("complete", "Done")],
+        [verdict("next", subtask="Click it", criterion="clicked"), verdict("done", evidence="408")])
+    engine.capture_requested.disconnect()
+    attempts = {"n": 0}
+
+    def capture():
+        attempts["n"] += 1
+        if attempts["n"] == 2:  # The frame right after the first input fails once.
+            engine.capture_failed("Capture failed: RuntimeError")
+        else:
+            engine.observation_ready(observation(), engine.generation)
+
+    engine.capture_requested.connect(capture)
+    events, record = [], engine._record
+    engine._record = lambda event, **kw: (events.append(event), record(event, **kw))[1]
+    reports = []
+    engine.terminal_ready.connect(reports.append)
+    try:
+        engine.submit("Click it")
+        qtbot.waitUntil(lambda: bool(reports), timeout=8000)
+        assert "capture_retry" in events and engine.capture_retries == 0
+        assert bridge.executed  # The task went on after the failed frame.
+    finally:
+        engine.close()
+
+
+def test_after_an_app_launch_the_new_window_is_awaited(qtbot):
+    launch = Decision("action", "Open Edge", {"op": "press", "key": "WIN"}, risk="routine",
+                      expected_result="Edge opens", then=({"op": "text", "text": "Edge"},
+                                                         {"op": "press", "key": "ENTER"}))
+    engine, bridge, model, _ = lean(
+        [launch, Decision("complete", "Done", previous_step=ok())],
+        [verdict("next", subtask="Open Edge", criterion="Edge open"), verdict("done", answer="ok")])
+    # The screen is still for a while after ENTER (old window, foreground 77) before the new
+    # window (foreground 88) appears: planning must wait for it.
+    settled_on = []
+    frames = {"settling": 0}
+
+    def capture():
+        if engine.phase == "settling":
+            frames["settling"] += 1
+            fg = 77 if frames["settling"] < 5 else 88
+            engine.observation_ready(observation(foreground=fg), engine.generation)
+            if engine.phase != "settling":
+                settled_on.append(engine.observation.foreground if engine.observation else fg)
+        else:
+            engine.observation_ready(observation(), engine.generation)
+
+    engine.capture_requested.disconnect()
+    engine.capture_requested.connect(capture)
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("open edge")
+        qtbot.waitUntil(lambda: bool(finished), timeout=10000)
+        assert frames["settling"] >= 5  # Kept watching past the still frames of the old window.
+    finally:
+        engine.close()
+
+
+def test_the_same_text_may_be_typed_into_another_field_after_a_click(qtbot):
+    email = {"op": "text", "text": "thomas@example.com"}
+
+    def act(action, summary):
+        return Decision("action", summary, action, risk="routine", expected_result="ok",
+                        previous_step=ok())
+
+    engine, bridge, _, _ = lean(
+        [act(email, "Type email in Sign In"),
+         act({"op": "click", "x": 30, "y": 40}, "Focus Create Account email"),
+         act(email, "Type email in Create Account"),
+         act(email, "Type it again"),           # Same field, no click: a duplicate.
+         Decision("complete", "Done", previous_step=ok())],
+        [verdict("next", subtask="Fill the forms", criterion="filled"), verdict("done", answer="ok")])
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("create the account")
+        qtbot.waitUntil(lambda: bool(finished) or not engine.active, timeout=8000)
+        typed = [a for a, *_ in bridge.executed if a["op"] == "text"]
+        assert typed == [email, email]  # Once per field; the duplicate was rejected.
+    finally:
+        engine.close()
+
+
+def jev_lean(decisions, verdicts, answers):
+    """Lean engine routed through Auto, with a fake Jev returning `answers` in turn."""
+    engine, bridge, model, calls = lean(decisions, verdicts, provider="router")
+    calls["jev"] = []
+
+    async def judge_screen(image, criterion, expected=None, final=None):
+        calls["jev"].append({"criterion": criterion, "expected": expected, "final": final})
+        value = answers.pop(0) if answers else None
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    model.judge_screen = judge_screen
+    # Real executor calls take seconds and Jev about one: make the fake executor slower.
+    decide = model.decide
+
+    async def slow_decide(*args, **kwargs):
+        await asyncio.sleep(0.15)
+        return await decide(*args, **kwargs)
+
+    model.decide = slow_decide
+    return engine, bridge, model, calls
+
+
+def test_jev_ends_a_subtask_without_an_executor_call(qtbot):
+    engine, bridge, model, calls = jev_lean(
+        [click(10)],  # No "complete" decision is needed.
+        [verdict("next", subtask="Open the page", criterion="The job page shows Apply"),
+         verdict("done", answer="ok")],
+        [{"criterion": 0.95, "human_check": 0.0, "error_shown": 0.0, "expected": 0.9}])
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("open the job page")
+        qtbot.waitUntil(lambda: bool(finished), timeout=6000)
+        assert len(bridge.executed) == 1 and calls["jev"][0]["criterion"] == "The job page shows Apply"
+        assert engine.subtask_results[0]["succeeded"]
+        assert "visible (p=0.95)" in engine.subtask_results[0]["report"]
+    finally:
+        engine.close()
+
+
+def test_jev_confirms_steps_the_executor_was_unsure_about(qtbot):
+    unsure = {"status": "uncertain", "evidence": "not sure"}
+    engine, bridge, model, calls = jev_lean(
+        [click(10), click(20, previous=unsure), click(30, previous=unsure),
+         click(40, previous=unsure), Decision("complete", "Done", previous_step=unsure)],
+        [verdict("next", subtask="Fill it", criterion="Form filled"), verdict("done", answer="ok")],
+        [{"criterion": 0.1, "expected": 0.92, "human_check": 0.0, "error_shown": 0.0}] * 4)
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("fill the form")
+        qtbot.waitUntil(lambda: bool(finished), timeout=8000)
+        # Without Jev, three "uncertain" judgements would have failed the subtask.
+        assert len(bridge.executed) == 4 and engine.subtask_results[0]["succeeded"]
+    finally:
+        engine.close()
+
+
+def test_jev_can_finish_the_whole_task(qtbot):
+    engine, bridge, model, calls = jev_lean(
+        [click(10)],
+        [verdict("next", subtask="Submit", criterion="Confirmation shown")],  # One orchestrator call.
+        [{"criterion": 0.9, "task_done": 0.95, "expected": 0.9, "human_check": 0.0, "error_shown": 0.0}])
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("submit the application")
+        qtbot.waitUntil(lambda: bool(finished), timeout=6000)
+        assert len(calls["orchestrate"]) == 1 and calls["jev"][0]["final"] == "Calculator shows 408"
+    finally:
+        engine.close()
+
+
+def test_without_jev_the_executor_decides_as_before(qtbot):
+    engine, bridge, model, calls = jev_lean(
+        [click(10), Decision("complete", "Done", previous_step=ok())],
+        [verdict("next", subtask="Click", criterion="clicked"), verdict("done", answer="ok")],
+        [None])  # No key, breaker open or daily limit: judge_screen returns None.
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("check the weather")
+        qtbot.waitUntil(lambda: bool(finished), timeout=6000)
+        assert engine.subtask_results[0]["succeeded"] and len(bridge.executed) == 1
+        assert calls["jev"][0]["final"] is None  # An information task needs a written answer.
+    finally:
+        engine.close()
+
+
+def test_an_executor_reply_that_arrives_first_is_used_and_jev_is_dropped(qtbot):
+    engine, bridge, model, calls = jev_lean(
+        [click(10), Decision("complete", "Done", previous_step=ok())],
+        [verdict("next", subtask="Click", criterion="clicked"), verdict("done", answer="ok")],
+        [])
+    judge = model.judge_screen
+
+    async def slow_judge(*args, **kwargs):
+        await asyncio.sleep(1.0)
+        return {"criterion": 0.99, "expected": 0.99, "human_check": 0.0, "error_shown": 0.0}
+
+    model.judge_screen = slow_judge
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("click it")
+        qtbot.waitUntil(lambda: bool(finished), timeout=6000)
+        assert engine.subtask_results[0]["report"] == "Done"  # The executor's own completion.
+    finally:
+        engine.close()
+
+
+def test_jev_is_not_asked_after_a_scroll(qtbot):
+    scroll = Decision("action", "Scroll", {"op": "scroll", "x": 10, "y": 10, "delta": -480},
+                      risk="routine", expected_result="More of the form")
+    engine, bridge, model, calls = jev_lean(
+        [scroll, click(10, previous=ok()), Decision("complete", "Done", previous_step=ok())],
+        [verdict("next", subtask="Fill", criterion="Filled"), verdict("done", answer="ok")],
+        [{"criterion": 0.1, "expected": 0.9, "human_check": 0.0, "error_shown": 0.0}])
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("fill the form")
+        qtbot.waitUntil(lambda: bool(finished), timeout=8000)
+        assert len(calls["jev"]) == 1  # Only after the click, not after the scroll.
+    finally:
+        engine.close()
+
+
+def test_a_failed_click_may_be_tried_again_once_the_screen_moved_on(qtbot):
+    failed = {"status": "failed", "evidence": "nothing happened"}
+    engine, bridge, _, _ = lean(
+        [click(10), click(90, previous=failed), click(10, previous=ok()),
+         Decision("complete", "Done", previous_step=ok())],
+        [verdict("next", subtask="Use the dialog", criterion="Done"), verdict("done", answer="ok")])
+    finished = []
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("use the dialog")
+        qtbot.waitUntil(lambda: bool(finished), timeout=8000)
+        # The click at 10 failed on the first screen; after the click at 90 worked, the
+        # screen is a different one and the same spot may be right there.
+        xs = [a["x"] for a, *_ in bridge.executed]
+        assert len(xs) == 3 and xs[0] == xs[2] != xs[1]
+    finally:
+        engine.close()
+
+
+def test_forms_are_planned_one_screen_at_a_time():
+    from monster.providers.ollama import CONTEXT_GUIDE
+
+    assert "ONE SCREEN AT A TIME" in CONTEXT_GUIDE and "PAGEDOWN" in CONTEXT_GUIDE
+    assert "Never plan a field you cannot see" in CONTEXT_GUIDE

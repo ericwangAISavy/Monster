@@ -21,6 +21,7 @@ dependencies = [
 [project.scripts]
 monster = "monster.app:main"
 monster-tools = "monster.computer.harness:main"
+monster-watch = "monster.watch:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<9", "pytest-qt>=4.4,<5", "ruff>=0.11,<1"]
