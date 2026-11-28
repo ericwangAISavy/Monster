@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QLabel,
@@ -23,7 +24,8 @@ from PySide6.QtWidgets import (
 )
 
 from monster.agent.diagnostics import RUNTIME
-from monster.providers.config import OllamaConfig
+from monster.providers.claude_code import provider_for
+from monster.providers.config import CLAUDE_MODELS, PROVIDERS, OllamaConfig
 from monster.providers.jobs import ProviderJobs
 from monster.providers.ollama import PROBE_STAGES, OllamaProvider
 
@@ -33,9 +35,9 @@ class ProviderSettings(QDialog):
     activity_changed = Signal(str)
     provider_event = Signal(int, str, object)
 
-    def __init__(self, config, provider_factory=OllamaProvider):
+    def __init__(self, config, provider_factory=provider_for):
         super().__init__()
-        self.setWindowTitle("Monster · LAN Ollama")
+        self.setWindowTitle("Monster · AI model")
         self.setMinimumWidth(440)
         self.provider_factory = provider_factory
         self.config = config
@@ -59,9 +61,7 @@ class ProviderSettings(QDialog):
         # Existing active configurations are checked again by the task controller.
         # Saving only local execution policy should not require another UI probe.
         self.probed_config = (
-            replace(config, mode="demo", approve_each_step=True)
-            if config.mode in {"preview", "supervised"}
-            else None
+            self.check_key(config) if config.mode in {"preview", "supervised"} else None
         )
         self.setStyleSheet(
             "QDialog {background:#222626;} QLabel,QCheckBox {color:#f2f4f3;}"
@@ -103,6 +103,38 @@ class ProviderSettings(QDialog):
         self.mode.addItem("Ollama screenshot/action preview · no input", "preview")
         self.mode.addItem("Real computer control (experimental)", "supervised")
         self.mode.setCurrentIndex(self.mode.findData(config.mode))
+        self.provider = QComboBox()
+        for key, label in PROVIDERS.items():
+            self.provider.addItem(label, key)
+        self.provider.setCurrentIndex(max(0, self.provider.findData(config.provider)))
+        self.claude_model = QComboBox()
+        self.claude_model.addItems(CLAUDE_MODELS)
+        if config.claude_model not in CLAUDE_MODELS:
+            self.claude_model.addItem(config.claude_model)
+        self.claude_model.setCurrentText(config.claude_model)
+        self.claude_consent = QCheckBox(
+            "Send screenshots to Claude through this laptop's Claude Code login")
+        self.claude_consent.setChecked(config.claude_code_confirmed)
+        form.addRow("Intelligence", self.provider)
+        form.addRow("Claude model", self.claude_model)
+        self.claude_check_model = QComboBox()
+        self.claude_check_model.addItems(CLAUDE_MODELS)
+        if config.claude_check_model not in CLAUDE_MODELS:
+            self.claude_check_model.addItem(config.claude_check_model)
+        self.claude_check_model.setCurrentText(config.claude_check_model)
+        self.claude_check_model.setToolTip("Model for yes/no screen checks; a faster one cuts latency.")
+        form.addRow("Check model", self.claude_check_model)
+        form.addRow(self.claude_consent)
+        self.paid_cap = QDoubleSpinBox()
+        self.paid_cap.setRange(0, 1000)
+        self.paid_cap.setDecimals(2)
+        self.paid_cap.setPrefix("$ ")
+        self.paid_cap.setSuffix(" per day")
+        self.paid_cap.setValue(config.paid_daily_cap_usd)
+        self.paid_cap.setToolTip("Auto routing stops using Claude for the rest of the day once this "
+                                 "much was spent, and continues with the local model.")
+        form.addRow("Paid models: daily limit", self.paid_cap)
+        self.form = form
         form.addRow("Server", self.url)
         form.addRow("Installed model", self.model)
         form.addRow("Total request timeout", self.timeout)
@@ -114,22 +146,56 @@ class ProviderSettings(QDialog):
         self.approve_each_step.setEnabled(config.mode == "supervised")
         self.mode.currentIndexChanged.connect(
             lambda _: self.approve_each_step.setEnabled(
-                self.mode.currentData() == "supervised" and not self.hands_free.isChecked()
+                self.mode.currentData() == "supervised" and not self.no_approval()
             )
         )
         form.addRow(self.approve_each_step)
-        self.hands_free = QCheckBox("Hands-free: no approval prompts")
-        self.hands_free.setChecked(config.hands_free)
-        self.hands_free.setToolTip("Runs routine actions and verifies completion automatically. Stops if review or clarification is required.")
-        form.addRow(self.hands_free)
-        self.hands_free.toggled.connect(
-            lambda enabled: self.approve_each_step.setEnabled(
-                self.mode.currentData() == "supervised" and not enabled
+        self.approval = QComboBox()
+        self.approval.addItem("No approval", True)
+        self.approval.addItem("Laptop approval", False)
+        self.approval.setCurrentIndex(self.approval.findData(config.hands_free))
+        self.approval.setToolTip(
+            "No approval: tasks and remote (ChatGPT/Claude) actions run without prompts; a task "
+            "verifies completion itself and stops if review or clarification is required. "
+            "Laptop approval: you review on the laptop.")
+        form.addRow("Approval", self.approval)
+        self.pipeline = QComboBox()
+        self.pipeline.addItem("Lean: one model call per step (fastest)", "lean")
+        self.pipeline.addItem("Classic: separate step and completion checks", "classic")
+        self.pipeline.setCurrentIndex(max(0, self.pipeline.findData(config.pipeline)))
+        self.pipeline.setToolTip(
+            "Lean: the orchestrator picks one subtask at a time and checks each result; the "
+            "executor judges every step inside its next planning call and waits for the screen "
+            "to settle locally. Classic: an up-front plan with separate model checks.")
+        form.addRow("Pipeline", self.pipeline)
+        self.orchestrate = QCheckBox("Plan tasks as steps first (orchestrator)")
+        self.orchestrate.setChecked(config.orchestrate)
+        self.orchestrate.setToolTip(
+            "Monster first splits the task into small steps, runs each one, and re-plans "
+            "when a step fails. Turn off to run every task as a single step loop.")
+        form.addRow(self.orchestrate)
+        self.merged_checks = QCheckBox("Faster checks: the planner verifies routine steps")
+        self.merged_checks.setChecked(config.merged_checks)
+        self.merged_checks.setToolTip(
+            "Routine clicks, keys and strokes are checked by the next planning call instead of "
+            "a separate check call. Typing, app launches and completion keep the independent check.")
+        form.addRow(self.merged_checks)
+        self.enforce_policies = QCheckBox("Safety policies: stop or ask before sensitive actions")
+        self.enforce_policies.setChecked(config.enforce_policies)
+        self.enforce_policies.setToolTip(
+            "On: sending, deleting, purchases, installs, credentials and uncertain steps need "
+            "review, typing tasks never send, and only listed shortcuts are allowed. Off: none "
+            "of these stop a task. The stop key, input cleanup, the controlling-app guard and "
+            "missions are unaffected.")
+        form.addRow(self.enforce_policies)
+        self.approval.currentIndexChanged.connect(
+            lambda _: self.approve_each_step.setEnabled(
+                self.mode.currentData() == "supervised" and not self.no_approval()
             )
         )
         self.approve_each_step.setEnabled(config.mode == "supervised" and not config.hands_free)
         approval_hint = QLabel(
-            "With hands-free disabled, unchecking per-step approval lets routine actions, "
+            "With Laptop approval, unchecking per-step approval lets routine actions, "
             "including clearly benign clicks and Enter, run "
             "automatically after a screen recheck. Sensitive, uncertain or unclassified actions "
             "still ask and explain why. Final completion confirmation stays on."
@@ -210,7 +276,14 @@ class ProviderSettings(QDialog):
         outer.addWidget(buttons)
         area = self.screen().availableGeometry()
         self.resize(600, min(720, area.height() - 40))
+        self.provider.currentIndexChanged.connect(self._provider_changed)
+        self._provider_changed()
         for signal in (
+            self.provider.currentIndexChanged,
+            self.claude_check_model.currentTextChanged,
+            self.claude_model.currentTextChanged,
+            self.claude_consent.toggled,
+            self.paid_cap.valueChanged,
             self.url.textChanged,
             self.model.currentTextChanged,
             self.timeout.valueChanged,
@@ -224,6 +297,40 @@ class ProviderSettings(QDialog):
             signal.connect(self.invalidate)
         self.finished.connect(self._closed)
 
+    def uses_claude(self):
+        return self.provider.currentData() == "claude_code"
+
+    def _provider_changed(self, *_):
+        provider = self.provider.currentData()
+        claude, auto = provider == "claude_code", provider == "router"
+        # Auto routing uses both: the Ollama model and Claude Haiku (models fixed by policy).
+        for widget in (self.claude_model, self.claude_check_model):
+            self.form.setRowVisible(widget, claude)
+        self.form.setRowVisible(self.claude_consent, claude or auto)
+        self.form.setRowVisible(self.paid_cap, auto)
+        for widget in (self.url, self.model, self.http, self.local):
+            self.form.setRowVisible(widget, not claude)
+        self.connect_button.setVisible(not claude)
+
+    @staticmethod
+    def check_key(config):
+        """The part of a configuration the vision + JSON check vouches for."""
+        return replace(config, mode="demo", approve_each_step=True, hands_free=False,
+                       orchestrate=False, merged_checks=False, enforce_policies=True,
+                       pipeline="classic")
+
+    def provider_values(self):
+        return {
+            "provider": self.provider.currentData(),
+            "claude_model": self.claude_model.currentText(),
+            "claude_check_model": self.claude_check_model.currentText(),
+            "claude_code_confirmed": self.claude_consent.isChecked(),
+            "paid_daily_cap_usd": round(self.paid_cap.value(), 2),
+        }
+
+    def no_approval(self):
+        return self.approval.currentData() is True
+
     def value(self):
         config = OllamaConfig(
             self.url.text().strip(),
@@ -232,9 +339,14 @@ class ProviderSettings(QDialog):
             self.http.isChecked(),
             self.local.isChecked(),
             self.mode.currentData(),
-            approve_each_step=self.approve_each_step.isChecked() and not self.hands_free.isChecked(),
-            hands_free=self.hands_free.isChecked(),
+            approve_each_step=self.approve_each_step.isChecked() and not self.no_approval(),
+            hands_free=self.no_approval(),
+            orchestrate=self.orchestrate.isChecked(),
+            merged_checks=self.merged_checks.isChecked(),
+            enforce_policies=self.enforce_policies.isChecked(),
+            pipeline=self.pipeline.currentData(),
             **self.inference_values(),
+            **self.provider_values(),
         )
         config.validate()
         return config
@@ -390,6 +502,7 @@ class ProviderSettings(QDialog):
             "demo",
             approve_each_step=True,  # Execution policy does not change model compatibility.
             **self.inference_values(),
+            **self.provider_values(),
         )
         config.validate()
         return config
@@ -397,9 +510,17 @@ class ProviderSettings(QDialog):
     def probe(self):
         try:
             config = self.value_for_checks()
-            if not config.model:
+            if config.provider == "router":
+                if not ((config.model and config.local_server_confirmed)
+                        or config.claude_code_confirmed):
+                    raise ValueError("Auto routing needs the Ollama model (with local-only "
+                                     "confirmation) and/or Claude consent before the probe.")
+            elif config.provider == "claude_code":
+                if not config.claude_code_confirmed:
+                    raise ValueError("Confirm sending screenshots to Claude before the vision probe.")
+            elif not config.model:
                 raise ValueError("Discover and select an installed vision model first.")
-            if not config.local_server_confirmed:
+            elif not config.local_server_confirmed:
                 raise ValueError("Confirm local-only server operation before the vision probe.")
             provider = self.provider_factory(config)
         except ValueError as exc:
@@ -433,7 +554,7 @@ class ProviderSettings(QDialog):
                 "Select a model and test vision + JSON."
             )
         else:
-            self.probed_config = self._probe_value
+            self.probed_config = self.check_key(self._probe_value)
             self.status.setText(
                 f"Vision + JSON probe passed · {result.model}. "
                 "This checks compatibility, not GUI grounding accuracy."
@@ -444,9 +565,7 @@ class ProviderSettings(QDialog):
             config = self.value()
             if self.pending:
                 raise ValueError("Wait for the current check or cancel it before saving.")
-            if config.mode in {"preview", "supervised"} and self.probed_config != replace(
-                config, mode="demo", approve_each_step=True
-            ):
+            if config.mode in {"preview", "supervised"} and self.probed_config != self.check_key(config):
                 raise ValueError(
                     "Run and pass the vision + JSON probe for these exact settings first."
                 )

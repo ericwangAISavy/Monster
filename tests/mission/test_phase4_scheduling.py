@@ -1,5 +1,6 @@
 import asyncio
 import time
+from itertools import count
 
 import pytest
 
@@ -128,7 +129,9 @@ def test_global_envelope_stops_incomplete_without_extra_calls(tmp_path, field, v
         from monster.mission.scheduling import MissionBudget
 
         plan = editor_plan(budget=MissionBudget(**{field: value}))
-        async with MissionCoordinator(tmp_path) as c:
+        # Charge a measurable duration even when a task completes within one OS clock tick.
+        ticks = count()
+        async with MissionCoordinator(tmp_path, monotonic=lambda: next(ticks)) as c:
             mid = plan.mission.mission_id
             await c.start_scheduled(plan)
             state = await c.consent_and_continue(mid, c.scheduler.consent_request(mid))

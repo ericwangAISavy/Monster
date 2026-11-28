@@ -83,6 +83,7 @@ def remote(qapp, tmp_path, monkeypatch):
     owners = {}  # hwnd -> pid; everything else belongs to another process.
     under = {}  # physical point -> hwnd
     bridge = RemoteBridge(ui, input_factory=FakeInput, windows_factory=FakeWindows,
+                          auto_approve=False,  # Pin laptop approval; tests opt in below.
                           capture=lambda display: observation(),
                           window_pid=lambda hwnd: owners.get(hwnd, 1),
                           window_at=lambda x, y: under.get((x, y), 5555))
@@ -206,8 +207,9 @@ def test_mcp_server_exposes_annotated_tools_behind_secret_path():
         assert base64.b64decode(shot.content[0].data) == b"jpegbytes"
         assert '"screenshot_id": "abc"' in shot.content[1].text
         assert '"status": "refused"' in refused.content[0].text
-        assert set(tools) == {"monster_status", "run_task", "task_status", "stop", "screenshot",
-                              "click", "scroll", "type_text", "press_keys"}
+        assert set(tools) == {"monster_status", "run_task", "task_status", "task_diagnostics",
+                              "stop", "screenshot",
+                              "click", "scroll", "drag", "type_text", "press_keys"}
         assert tools["screenshot"].annotations.readOnlyHint is True
         assert tools["click"].annotations.readOnlyHint is False
         assert tools["run_task"].annotations.readOnlyHint is False
@@ -315,3 +317,178 @@ def test_late_signal_from_previous_worker_is_ignored(qtbot, remote):
     assert not second.done() and bridge.action is not None
     bridge.cancel_action("test cleanup")
     qtbot.waitUntil(second.done, timeout=3000)
+
+
+def test_completed_task_status_includes_agent_result(qtbot, remote, monkeypatch):
+    from test_supervised import controller
+
+    from monster.computer import screenshot as screenshot_module
+    from monster.computer import windows as windows_module
+    from monster.providers.base import Decision
+
+    ui, bridge = remote
+    monkeypatch.setattr(windows_module, "WindowsInput", FakeWindows)
+    monkeypatch.setattr(screenshot_module, "capture_display", lambda display=None: observation())
+    engine, _, _ = controller([Decision("complete", "Yiwu: 61F, cloudy")])
+    ui.switch_controller(engine)
+    started = call(qtbot, bridge, "run_task", instruction="read today's forecast")
+    qtbot.waitUntil(lambda: engine.phase == "confirming", timeout=5000)
+    engine.respond(engine.question_id, "approve")
+    qtbot.waitUntil(lambda: call(qtbot, bridge, "task_status")["state"] != "running",
+                    timeout=3000)
+    status = call(qtbot, bridge, "task_status", task_id=started["task_id"])
+    assert status["state"] == "completed" and status["result"] == "Yiwu: 61F, cloudy"
+
+
+def test_approved_drag_maps_every_point_to_physical_pixels(qtbot, remote):
+    ui, bridge = remote
+    shot = call(qtbot, bridge, "screenshot")
+    future = bridge.call("act", kind="drag", screenshot_id=shot["screenshot_id"],
+                         points=[[800, 450], [900, 450], [900, 550]], duration=None)
+    qtbot.waitUntil(lambda: ui.pending_question is not None, timeout=3000)
+    request_id, text, _ = ui.pending_question
+    assert "Left-drag through 3 points" in text and not FakeInput.instances
+    ui.answer(request_id, "approve")
+    qtbot.waitUntil(future.done, timeout=3000)
+    assert future.result()["status"] == "executed"
+    executed = [op for op in FakeInput.instances[0].ops if op[0] == "execute"]
+    assert executed[0][1] == {"op": "drag", "x": -1600, "y": 900, "end_x": -1400, "end_y": 1100,
+                              "button": "left", "duration": 1.0, "path": [[-1400, 900]]}
+
+
+@pytest.mark.parametrize("points,duration", [
+    ([[1, 1]], None), ([[1, 1]] * 27, None), ([[1, 1], [2]], None), ([[1, 1], [2, 2]], 3.0),
+])
+def test_invalid_drag_requests_are_refused(qtbot, remote, points, duration):
+    _, bridge = remote
+    shot = call(qtbot, bridge, "screenshot")
+    with pytest.raises(RemoteError):
+        call(qtbot, bridge, "act", kind="drag", screenshot_id=shot["screenshot_id"],
+             points=points, duration=duration)
+
+
+def test_auto_approve_runs_raw_action_without_laptop_review(qtbot, remote):
+    ui, bridge = remote
+    bridge.auto_approve = True
+    shot = call(qtbot, bridge, "screenshot")
+    result = call(qtbot, bridge, "act", kind="click", screenshot_id=shot["screenshot_id"],
+                  x=800, y=450, button="left", double=False)
+    assert result["status"] == "executed" and ui.pending_question is None
+    executed = [op for op in FakeInput.instances[0].ops if op[0] == "execute"]
+    assert executed[0][1] == {"op": "click", "x": -1600, "y": 900, "button": "left"}
+    assert not ui.workspace_gate.busy
+
+
+def test_approval_follows_live_setting_by_default(qtbot, remote):
+    from dataclasses import replace
+
+    from monster.remote.bridge import RemoteBridge
+
+    ui, _ = remote
+    live = RemoteBridge(ui, input_factory=FakeInput, windows_factory=FakeWindows,
+                        capture=lambda display: observation(),
+                        window_pid=lambda hwnd: 1, window_at=lambda x, y: 5555)
+    ui.model_config = replace(ui.model_config, hands_free=True)
+    assert live.auto_approve is True
+    assert call(qtbot, live, "status")["approval"] == "none"
+    ui.model_config = replace(ui.model_config, hands_free=False)
+    assert live.auto_approve is False
+    assert call(qtbot, live, "status")["approval"] == "laptop"
+
+
+def test_saved_settings_default_to_no_approval(tmp_path):
+    import json
+
+    from monster.providers.config import load
+
+    assert load(tmp_path / "missing.json").hands_free is True
+    path = tmp_path / "ollama.json"
+    path.write_text(json.dumps({"mode": "demo"}), encoding="utf-8")
+    assert load(path).hands_free is True
+    path.write_text(json.dumps({"mode": "demo", "hands_free": False}), encoding="utf-8")
+    assert load(path).hands_free is False
+
+
+def test_task_diagnostics_explain_a_stopped_task(qtbot, remote, monkeypatch):
+    from test_supervised import controller
+
+    from monster.computer import screenshot as screenshot_module
+    from monster.computer import windows as windows_module
+    from monster.providers.base import Decision
+
+    ui, bridge = remote
+    monkeypatch.setattr(windows_module, "WindowsInput", FakeWindows)
+    monkeypatch.setattr(screenshot_module, "capture_display", lambda display=None: observation())
+    engine, _, _ = controller([Decision("unable", "Cannot find the Record button")])
+    ui.switch_controller(engine)
+    started = call(qtbot, bridge, "run_task", instruction="click Record")
+    qtbot.waitUntil(lambda: call(qtbot, bridge, "task_status")["state"] != "running",
+                    timeout=5000)
+    key = call(qtbot, bridge, "task_diagnostics", task_id=started["task_id"])
+    names = [event["event"] for event in key["events"]]
+    assert key["view"] == "key" and "proposal" in names and "task_terminated" in names
+    assert "provider_http_result" not in names and key["outcome"]["status"] == "error"
+    proposal = next(e for e in key["events"] if e["event"] == "proposal")
+    assert proposal["content"]["proposal"]["summary"] == "Cannot find the Record button"
+    full = call(qtbot, bridge, "task_diagnostics", task_id=started["task_id"], full=True)
+    assert len(full["events"]) >= len(key["events"]) and full["view"] == "full"
+    with pytest.raises(RemoteError, match="Unknown task_id"):
+        call(qtbot, bridge, "task_diagnostics", task_id="nope")
+
+
+def _start_with_context(qtbot, remote, monkeypatch, decisions, **context):
+    from test_supervised import controller
+
+    from monster.computer import screenshot as screenshot_module
+    from monster.computer import windows as windows_module
+
+    ui, bridge = remote
+    monkeypatch.setattr(windows_module, "WindowsInput", FakeWindows)
+    monkeypatch.setattr(screenshot_module, "capture_display", lambda display=None: observation())
+    engine, _, _ = controller(decisions)
+    ui.switch_controller(engine)
+    started = call(qtbot, bridge, "run_task", instruction="draw the design", **context)
+    return ui, bridge, engine, started
+
+
+def test_temporary_context_is_stored_and_deleted_when_the_task_succeeds(qtbot, remote, monkeypatch):
+    from monster.providers.base import Decision
+
+    ui, bridge, engine, started = _start_with_context(
+        qtbot, remote, monkeypatch, [Decision("complete", "Drawn")],
+        context_text="Requirements: payments service",
+        context_files=[{"name": "notes.md", "data": base64.b64encode(b"# Notes").decode()}],
+        context_images=[{"name": "sketch.png", "data": base64.b64encode(b"PNG").decode()}])
+    store = ui.context_store
+    bundle = engine.context_bundle_id
+    assert started["temporary_context"]["items"] == 3 and len(store.documents(bundle_id=bundle)) == 3
+    qtbot.waitUntil(lambda: engine.phase == "confirming", timeout=5000)
+    engine.respond(engine.question_id, "approve")
+    qtbot.waitUntil(lambda: call(qtbot, bridge, "task_status")["state"] == "completed", timeout=3000)
+    assert store.bundle(bundle) is None and store.documents(bundle_id=bundle) == []
+
+
+def test_temporary_context_is_kept_for_a_retry_when_the_task_fails(qtbot, remote, monkeypatch):
+    from monster.providers.base import Decision
+
+    ui, bridge, engine, _started = _start_with_context(
+        qtbot, remote, monkeypatch, [Decision("unable", "Cannot find the app")],
+        context_text="Requirements: payments service")
+    bundle = engine.context_bundle_id
+    qtbot.waitUntil(lambda: call(qtbot, bridge, "task_status")["state"] != "running", timeout=5000)
+    assert ui.context_store.bundle(bundle)["status"] == "kept"
+    assert call(qtbot, bridge, "task_status")["temporary_context"]["kept_for_retry"] is True
+
+
+def test_bad_temporary_context_is_refused_before_the_task_starts(qtbot, remote, monkeypatch):
+    from test_supervised import controller
+
+    ui, bridge = remote
+    engine, _, _ = controller([])
+    ui.switch_controller(engine)
+    with pytest.raises(RemoteError, match="base64"):
+        call(qtbot, bridge, "run_task", instruction="x",
+             context_files=[{"name": "a.pdf", "data": "not base64!!"}])
+    with pytest.raises(RemoteError, match="readable file"):
+        call(qtbot, bridge, "run_task", instruction="x", context_paths=["C:/no/such/file.pdf"])
+    assert not engine.active

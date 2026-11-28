@@ -14,12 +14,28 @@ from concurrent.futures import Future
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QImage
 
-from monster.computer.contracts import KEYS, validate_action
+from monster.computer.contracts import KEYS, MAX_DRAG_PATH, validate_action
 
 APPROVAL_SECONDS = 60
 FRAME_MAX_AGE_S = 120
 MAX_IMAGE_EDGE = 1600
 MAX_TEXT = 2000
+MAX_DIAGNOSTIC_EVENTS = 300
+# Events that explain why a task advanced or stopped; the rest is HTTP/worker plumbing.
+KEY_EVENTS = frozenset({
+    "task_started", "proposal", "proposal_rejected", "verification_result",
+    "verification_reobserve_requested", "scene_recheck_result", "input_result",
+    "completion_verification", "launch_state_observed", "app_launch_stage",
+    "draft_target_result", "drawing_target_result", "review_response", "capture_failed",
+    "model_result", "task_terminated", "startup_failed", "dispatch_requested",
+    "review_requested", "clarification_requested", "launch_query_confirmed",
+    "plan_requested", "plan_created", "plan_approved", "subtask_started", "subtask_finished",
+    "assessment_requested", "plan_assessed", "plan_revised", "protected_window_refused",
+    "orchestration_requested", "orchestration_result", "orchestration_retry",
+    "context_projects_chosen",
+    "context_fetched", "screen_settled", "batch_planned", "batch_step",
+    "screen_check", "human_check_detected", "task_done_by_screen_check",
+})
 
 
 class RemoteError(RuntimeError):
@@ -39,9 +55,12 @@ class RemoteBridge(QObject):
     _posted = Signal(object)
 
     def __init__(self, ui, input_factory=None, windows_factory=None, capture=None,
-                 clock=time.monotonic, window_pid=None, window_at=None, parent=None):
+                 clock=time.monotonic, window_pid=None, window_at=None, parent=None,
+                 auto_approve=None):
         super().__init__(parent)
         self.ui = ui
+        # None follows the user's live Approval setting; True/False pins it (tests).
+        self._auto_approve = auto_approve
         if input_factory is None:
             from monster.agent.input_bridge import InputBridge
             input_factory = InputBridge
@@ -69,6 +88,18 @@ class RemoteBridge(QObject):
         self.approval_timer = QTimer(self)
         self.approval_timer.setSingleShot(True)
         self.approval_timer.timeout.connect(lambda: self._decline("Approval expired on the laptop."))
+
+    @property
+    def auto_approve(self):
+        """With "No approval", raw actions skip the laptop review. Every other check still
+        applies, and Stop / Ctrl+Alt+X still cancel."""
+        if self._auto_approve is not None:
+            return self._auto_approve
+        return getattr(getattr(self.ui, "model_config", None), "hands_free", False) is True
+
+    @auto_approve.setter
+    def auto_approve(self, value):
+        self._auto_approve = value
 
     # ---- thread-safe entry -------------------------------------------------
     def call(self, name, **kwargs) -> Future:
@@ -147,6 +178,7 @@ class RemoteBridge(QObject):
             "raw_action_pending": self.action is not None,
             "last_task": self._task_view(),
             "busy_reason": self._busy_reason(),
+            "approval": "none" if self.auto_approve else "laptop",
         }
 
     # ---- high-level tasks --------------------------------------------------
@@ -172,10 +204,43 @@ class RemoteBridge(QObject):
             "waiting_for_laptop_review": bool(pending),
             "review_text": pending[1] if pending else None,
             "message": task["message"],
+            "result": task.get("result"),
+            "temporary_context": ({"items": task.get("context_items", 0),
+                                   "kept_for_retry": task["state"] != "completed"}
+                                  if task.get("bundle_id") else None),
+            "plan": [item["instruction"] for item in (getattr(controller, "plan", None) or ())]
+                    if task["state"] == "running" else None,
+            "current_step": (getattr(controller, "plan_index", 0) + 1)
+                            if task["state"] == "running" and getattr(controller, "plan", None) else None,
             "confirmed_input_transactions": getattr(controller, "actions", None),
         }
 
-    def op_run_task(self, future, instruction):
+    def _temporary_context(self, text, files, images, paths):
+        """Decode one command's temporary context: (text, [(name, bytes)], [(name, bytes)])."""
+        def attachments(items, label):
+            decoded = []
+            for item in items or ():
+                if (type(item) is not dict or type(item.get("name")) is not str
+                        or type(item.get("data")) is not str):
+                    raise RemoteError(f"Each {label} needs a name and base64 data.")
+                try:
+                    decoded.append((item["name"], base64.b64decode(item["data"], validate=True)))
+                except (ValueError, TypeError):
+                    raise RemoteError(f"{label.capitalize()} {item['name']!r} is not valid base64.") from None
+            return decoded
+
+        if text is not None and type(text) is not str:
+            raise RemoteError("context_text must be text.")
+        file_items = attachments(files, "file")
+        links = []
+        for path in paths or ():
+            if type(path) is not str or not os.path.isfile(path):
+                raise RemoteError(f"Context path {path!r} is not a readable file.")
+            links.append(path)  # Used in place: uploads pick this exact file.
+        return text, file_items, attachments(images, "image"), links
+
+    def op_run_task(self, future, instruction, context_text=None, context_files=None,
+                    context_images=None, context_paths=None):
         instruction = (instruction or "").strip()
         if not instruction:
             raise RemoteError("Instruction is empty.")
@@ -190,22 +255,51 @@ class RemoteBridge(QObject):
         if reason:
             raise RemoteError(reason)
         target = self._target_window()
+        # Temporary context belongs to this one command: stored before the task starts,
+        # deleted when it succeeds, kept for a retry when it fails or stops.
+        bundle_id = None
+        store = getattr(self.ui, "context_store", None)
+        text, files, images, links = self._temporary_context(
+            context_text, context_files, context_images, context_paths)
+        if (text and text.strip()) or files or images or links:
+            if store is None:
+                raise RemoteError("Monster's context store is unavailable; temporary context "
+                                  "cannot be used.")
+            from monster.context.store import ContextError
+            try:
+                bundle_id = store.create_bundle(text=text, files=files, images=images,
+                                                links=links)
+            except ContextError as exc:
+                raise RemoteError(str(exc)) from None
+        controller.context_bundle_id = bundle_id
         self.ui.activation_target = target
         self.ui.submit(instruction)
         if not controller.active or self.ui.last_task_outcome != "running":
+            if bundle_id:
+                store.delete_bundle(bundle_id)
             raise RemoteError(
                 "Monster did not start the task. See Last failure on the laptop for details.")
         task = {"id": uuid.uuid4().hex[:12], "instruction": instruction, "state": "running",
                 "message": None, "controller": controller,
-                "generation": controller.run_generation}
+                "generation": controller.run_generation, "bundle_id": bundle_id,
+                "context_items": len(store.documents(bundle_id=bundle_id)) if bundle_id else 0}
+        if bundle_id:
+            store.attach_run(bundle_id, task["id"])
+
+        def settle_context(succeeded, current=task):
+            if current.get("bundle_id") and store is not None:
+                store.finish_bundle(current["bundle_id"], succeeded)
 
         def finished(text, current=task):
             if current["state"] == "running" and self.task is current:
                 current["state"], current["message"] = "completed", text
+                current["result"] = getattr(controller, "completion_summary", None)
+                settle_context(True)
 
         def failed(text, current=task):
             if current["state"] == "running" and self.task is current:
                 current["state"], current["message"] = "stopped_incomplete", text
+                settle_context(False)
 
         if self.task:
             self._disconnect_task(self.task)
@@ -227,6 +321,31 @@ class RemoteBridge(QObject):
         if self.task is None or (task_id and task_id != self.task["id"]):
             raise RemoteError("Unknown task_id. Only the most recent remote task is tracked.")
         return self._task_view()
+
+    def op_task_diagnostics(self, future, task_id=None, full=False):
+        """Read-only event trail of the tracked task, without screenshots."""
+        task = self.task
+        if task is None or (task_id and task_id != task["id"]):
+            raise RemoteError("Unknown task_id. Only the most recent remote task is tracked.")
+        controller = self._controller()
+        if (controller is not task["controller"]
+                or getattr(controller, "run_generation", None) != task["generation"]):
+            raise RemoteError("This task's diagnostics were replaced by a newer run.")
+        snapshot = controller.diagnostic_snapshot(include_content=True)
+        if snapshot is None:
+            raise RemoteError("No diagnostics recorded for this task.")
+        data = snapshot.data
+        events = data["events"] if full else [e for e in data["events"] if e["event"] in KEY_EVENTS]
+        dropped = max(0, len(events) - MAX_DIAGNOSTIC_EVENTS)
+        return {
+            "task_id": task["id"], "state": self._task_view()["state"],
+            "outcome": data["outcome"], "summary": data["summary"],
+            "configuration": {k: data["configuration"].get(k)
+                              for k in ("provider", "model", "mode", "hands_free",
+                                        "approve_each_step")},
+            "events": events[-MAX_DIAGNOSTIC_EVENTS:], "events_omitted": dropped,
+            "view": "full" if full else "key",
+        }
 
     def op_stop(self, future):
         stopped = []
@@ -326,6 +445,25 @@ class RemoteBridge(QObject):
                 raise RemoteError("delta must be a non-zero integer from -10 to 10 notches.")
             action = {"op": "scroll", "x": px, "y": py, "delta": delta * 120}
             summary = f"Scroll {'down' if delta < 0 else 'up'} {abs(delta)} at ({params['x']}, {params['y']})."
+        elif kind == "drag":
+            points = params["points"]
+            if (type(points) is not list or not 2 <= len(points) <= MAX_DRAG_PATH + 2
+                    or any(type(p) not in (list, tuple) or len(p) != 2 for p in points)):
+                raise RemoteError(f"points must be 2-{MAX_DRAG_PATH + 2} [x, y] pairs.")
+            duration = params.get("duration")
+            if duration is None:
+                duration = 0.5 if len(points) == 2 else 1.0
+            if type(duration) not in (int, float) or not 0.1 <= duration <= 1.5:
+                raise RemoteError("duration must be 0.1-1.5 seconds.")
+            mapped = [self._frame_point(params["screenshot_id"], x, y) for x, y in points]
+            (sx, sy), (ex, ey) = mapped[0], mapped[-1]
+            action = {"op": "drag", "x": sx, "y": sy, "end_x": ex, "end_y": ey,
+                      "button": "left", "duration": float(duration)}
+            if len(mapped) > 2:
+                action["path"] = [list(p) for p in mapped[1:-1]]
+            summary = (f"Left-drag through {len(points)} points from screenshot "
+                       f"({points[0][0]}, {points[0][1]}) to ({points[-1][0]}, {points[-1][1]}) "
+                       f"over {float(duration):.1f}s. The button is held the whole time.")
         elif kind == "type_text":
             text = params["text"]
             if type(text) is not str or not text or len(text) > MAX_TEXT:
@@ -357,6 +495,10 @@ class RemoteBridge(QObject):
         self.action = {"id": request_id, "future": future, "action": action, "summary": summary,
                        "target": target, "displays": displays, "lease": None, "bridge": None,
                        "jobs": {}, "receipt": None, "error": None}
+        if self.auto_approve:
+            self.ui.notice("Remote action: " + summary.splitlines()[0], 2000)
+            self._execute(self.action)
+            return
         self.ui.question(
             request_id,
             "ChatGPT requests one raw action:\n" + summary +

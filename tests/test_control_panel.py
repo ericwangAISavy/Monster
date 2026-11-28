@@ -23,7 +23,8 @@ def test_panel_docks_and_stays_open_until_dismissed(qtbot, qapp):
     assert not panel.isVisible()
 
 
-def test_tray_actions_open_embedded_settings_and_preserve_save(qtbot, qapp, tmp_path):
+def test_tray_actions_open_embedded_settings_and_preserve_save(qtbot, qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(CompanionApp, "register_hotkeys", lambda _self: [])
     ui = CompanionApp(qapp, MockTaskController(), tmp_path / 'prefs.json', enable_tray=False)
     ui.create_tray()
     panel = ui.control_panel

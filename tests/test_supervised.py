@@ -85,7 +85,11 @@ class FakeModel:
     async def verify_action(self, *args):
         return Verification("succeeded", "Simulated expected visual result is present")
 
-    async def decide(self, *args, history=()):
+    async def verify_completion(self, *args):
+        # Inconclusive by default: a completion claim after a failed step stays rejected.
+        return Verification("uncertain", "Simulated whole-task check is inconclusive")
+
+    async def decide(self, *args, history=(), **kwargs):
         self.history.append(history)
         return self.decisions.pop(0) if self.decisions else Decision("unable", "No more steps")
 
@@ -550,7 +554,8 @@ def test_wrong_click_cannot_repeat_despite_changed_screenshot_and_coordinate_jit
         assert len(actions) == 3
         assert actions[0]["x"] == -90 and actions[1]["x"] == -30
         assert actions[2] == {"op": "text", "text": "Hello"}
-        assert engine.verification_calls == 3
+        # The failed click gets one later look (no input) before it is accepted as failed.
+        assert engine.verification_calls == 4
         assert any("different" in line or "rejected" in line for line in engine.history)
     finally:
         engine.close()
@@ -772,10 +777,10 @@ def test_initial_pill_focus_handoff_is_explicit_before_task_start(
 ):
     import monster.app as app_module
     import monster.computer.windows as windows_module
-    from monster import native
     from monster.lifecycle import MockTaskController
 
     engine, bridge, _ = controller([])
+    monkeypatch.setattr(app_module.CompanionApp, "register_hotkeys", lambda _self: [])
     ui = app_module.CompanionApp(
         qapp, MockTaskController(), tmp_path / "companion.json", enable_tray=False
     )
@@ -783,9 +788,6 @@ def test_initial_pill_focus_handoff_is_explicit_before_task_start(
     foreground = [int(ui.pill.winId()) if target == "owned" else target]
     restores = []
     starts = []
-
-    class Api:
-        GetForegroundWindow = staticmethod(lambda: foreground[0])
 
     class Windows:
         def restore_foreground(self, target):
@@ -795,11 +797,10 @@ def test_initial_pill_focus_handoff_is_explicit_before_task_start(
                 foreground[0] = target
             return restored
 
-    # Stand in for native focus infrastructure, never target text or UI semantics.
-    monkeypatch.setattr(native, "user32", lambda: Api())
+    # Simulate focus handoffs at the boundary used by the app.
+    monkeypatch.setattr(app_module, "foreground_window", lambda: foreground[0])
     monkeypatch.setattr(windows_module, "WindowsInput", Windows)
     monkeypatch.setattr(app_module, "focus_window", lambda window: foreground.__setitem__(0, 999))
-    monkeypatch.setattr(ui, "register_hotkeys", list)
     real_submit = engine.submit
 
     def submit(instruction):
@@ -990,10 +991,13 @@ def test_capture_wait_distinguishes_cancel_from_backend_failure(qtbot, cancel):
         if cancel:
             engine.cancel()
         else:
+            # A failed capture is retried twice before the task fails.
+            engine.capture_requested.connect(
+                lambda: engine.capture_failed("Capture backend unavailable"))
             engine.capture_failed("Capture backend unavailable")
-        qtbot.waitUntil(lambda: engine.phase == "idle")
+        qtbot.waitUntil(lambda: engine.phase == "idle", timeout=6000)
         expected = "completed 0, failed 0, cancelled 1" if cancel else (
-            "completed 0, failed 1, cancelled 0"
+            "completed 0, failed 3, cancelled 0"
         )
         assert f"Screenshot capture: {expected}" in engine.failure_diagnostics()
         assert not bridge.executed
@@ -1587,7 +1591,8 @@ def test_explicit_click_once_never_dispatches_second_input(qtbot, approve_each_s
         engine.submit("go to startup btn and click once")
         qtbot.waitUntil(lambda: bool(failures))
         assert len(bridge.executed) == 1
-        assert engine.verification_calls == (2 if status == "uncertain" else 1)
+        # A failed/uncertain click gets one later look; still exactly one input.
+        assert engine.verification_calls == (1 if status == "succeeded" else 2)
         if status != "succeeded":
             assert engine.calls == 1
             assert "one-click" in failures[0].lower()
@@ -2299,3 +2304,205 @@ def test_report_new_document_rejects_wrong_chord_then_dispatches_reviewed_ctrl_n
         assert len(reviews) == 1
     finally:
         engine.close()
+
+
+def test_information_task_completion_reports_model_answer(qtbot):
+    engine, bridge, _ = controller(
+        [Decision("complete", "Yiwu: 61F, cloudy, high 67F, low 58F")]
+    )
+    questions, finished = [], []
+    engine.capture_requested.connect(
+        lambda: engine.observation_ready(observation(), engine.generation)
+    )
+    engine.approval_requested.connect(lambda rid, text: questions.append((rid, text)))
+    engine.finished.connect(finished.append)
+    try:
+        engine.submit("read today's forecast in the open Weather app")
+        qtbot.waitUntil(lambda: len(questions) == 1)
+        assert "61F, cloudy" in questions[0][1] and not bridge.executed
+        engine.respond(questions[0][0], "approve")
+        qtbot.waitUntil(lambda: bool(finished))
+        assert "confirmed by you" in finished[0] and "61F, cloudy" in finished[0]
+        assert engine.completion_summary == "Yiwu: 61F, cloudy, high 67F, low 58F"
+    finally:
+        engine.close()
+
+
+def test_rejection_stop_names_the_last_rejection_reason(qtbot):
+    bad = Decision(
+        "action", "Click unchanged target", {"op": "click", "x": 20, "y": 20}, risk="routine"
+    )
+    engine, _, model = controller([bad] * 6)
+    engine.config = replace(engine.config, approve_each_step=False)
+    failures = []
+
+    async def verify(*args):
+        return Verification("failed", "Target did not respond")
+
+    model.verify_action = verify
+    engine.capture_requested.connect(
+        lambda: engine.observation_ready(observation(), engine.generation)
+    )
+    engine.failed.connect(failures.append)
+    try:
+        engine.submit("click the target button")
+        qtbot.waitUntil(lambda: bool(failures))
+        assert "Last rejection:" in failures[0]
+    finally:
+        engine.close()
+
+
+def _painted(rect_color_region=None, foreground_rect=None):
+    image = QImage(100, 100, QImage.Format.Format_RGB32)
+    image.fill(QColor("#ffffff"))
+    if rect_color_region:
+        x, y, w, h = rect_color_region
+        for px in range(x, x + w):
+            for py in range(y, y + h):
+                image.setPixelColor(px, py, QColor("#000000"))
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")
+    png = bytes(data)
+    bounds = Bounds(-100, 0, 100, 100)
+    return Observation("frame", time.monotonic(), bounds, (bounds,), png,
+                       hashlib.sha256(png).hexdigest(), 77, foreground_rect)
+
+
+def test_activity_outside_the_target_window_does_not_block_the_recheck():
+    window = Bounds(-100, 0, 50, 100)  # Left half of the capture, in physical pixels.
+    action = {"op": "click", "x": 20, "y": 20}
+    before = _painted(foreground_rect=window)
+    spinner = _painted((70, 40, 25, 25), foreground_rect=window)  # Right half changed.
+    details = {}
+    assert scene_matches(before, spinner, action, diagnostics=details)
+    assert details["reason"] == "target_unchanged"
+    # Live content elsewhere inside the target window no longer blocks a click; a change
+    # at the click target does.
+    inside = _painted((5, 60, 25, 25), foreground_rect=window)
+    assert scene_matches(before, inside, action)
+    at_target = _painted((10, 10, 20, 20), foreground_rect=window)
+    assert not scene_matches(before, at_target, action)
+    moved = _painted(foreground_rect=Bounds(-90, 0, 50, 100))
+    details = {}
+    assert not scene_matches(before, moved, action, diagnostics=details)
+    assert details["reason"] == "foreground_window_moved"
+    # Without a known window rectangle the whole capture is still compared.
+    assert not scene_matches(_painted(), _painted((70, 40, 25, 25)), action)
+
+
+def test_repeat_rejection_tells_planner_to_check_whether_the_effect_already_happened(qtbot):
+    click = Decision("action", "Select Full Screen", {"op": "click", "x": 20, "y": 20},
+                     risk="routine")
+    engine, bridge, model = controller([click, click, Decision("complete", "Full Screen selected")])
+    engine.config = replace(engine.config, approve_each_step=False)
+    verdicts = iter(["failed", "failed"])
+
+    async def verify(*args):
+        return Verification(next(verdicts, "succeeded"), "Radio state unclear")
+
+    async def whole_task(*args):
+        completion_checks.append(args)
+        return Verification("succeeded", "Full Screen is selected")
+
+    completion_checks = []
+    model.verify_action = verify
+    model.verify_completion = whole_task
+    engine.capture_requested.connect(
+        lambda: engine.observation_ready(observation(), engine.generation)
+    )
+    try:
+        engine.submit("Select the Full Screen option in the open Screen Recorder window")
+        qtbot.waitUntil(lambda: engine.phase == "confirming", timeout=5000)
+        assert len(bridge.executed) == 1  # The repeated click was never dispatched.
+        assert len(completion_checks) == 1  # Completion after a failed check was rechecked.
+        assert any("intended effect of that action is already visible" in line
+                   for line in model.history[-1])
+    finally:
+        engine.close()
+
+
+
+def test_completion_after_failed_check_is_rejected_when_independent_check_disagrees(qtbot):
+    click = Decision("action", "Select option", {"op": "click", "x": 20, "y": 20}, risk="routine")
+    engine, bridge, model = controller([click, Decision("complete", "Done"),
+                                        Decision("complete", "Done again")])
+    engine.config = replace(engine.config, approve_each_step=False)
+    failures = []
+
+    async def verify(*args):
+        return Verification("failed", "Option not selected")
+
+    async def whole_task(*args):
+        return Verification("failed", "Option still unselected")
+
+    model.verify_action, model.verify_completion = verify, whole_task
+    engine.capture_requested.connect(
+        lambda: engine.observation_ready(observation(), engine.generation)
+    )
+    engine.failed.connect(failures.append)
+    try:
+        engine.submit("Select the option in the open window")
+        qtbot.waitUntil(lambda: bool(failures), timeout=6000)
+        assert len(bridge.executed) == 1 and not engine.human_result_confirmed
+        assert any("independent whole-task check did not confirm" in line
+                   for line in engine.history)
+    finally:
+        engine.close()
+
+
+def test_win_key_is_not_held_back_by_activity_in_the_current_window():
+    before, after = observation(), observation("#000000", foreground=88)
+    details = {}
+    assert scene_matches(before, after, {"op": "press", "key": "WIN"}, diagnostics=details)
+    assert details["reason"] == "screen_independent_key"
+    assert not scene_matches(before, after, {"op": "press", "key": "ENTER"})
+
+
+def test_click_outside_a_busy_front_window_only_needs_its_target_unchanged():
+    front = Bounds(-100, 0, 40, 100)  # Left part of the capture is the busy front window.
+    before = replace(observation(), foreground_rect=front)
+    image = QImage(100, 100, QImage.Format.Format_RGB32)
+    image.fill(QColor("#ffffff"))
+    for px in range(40):
+        for py in range(100):
+            image.setPixelColor(px, py, QColor("#000000"))  # The front window changed a lot.
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")
+    after = replace(before, png=bytes(data), sha256=hashlib.sha256(bytes(data)).hexdigest())
+    details = {}
+    assert scene_matches(before, after, {"op": "click", "x": 80, "y": 50}, diagnostics=details)
+    assert details["reason"] == "target_outside_foreground"
+    assert not scene_matches(before, after, {"op": "click", "x": 20, "y": 50})
+
+
+def _painted_full(base, rect_pixels):
+    image = QImage(100, 100, QImage.Format.Format_RGB32)
+    image.fill(QColor("#ffffff"))
+    for px, py in rect_pixels:
+        image.setPixelColor(px, py, QColor("#000000"))
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")
+    return replace(base, png=bytes(data), sha256=hashlib.sha256(bytes(data)).hexdigest())
+
+
+def test_live_content_in_the_target_window_does_not_block_input():
+    # A browser new-tab feed animates much of the window between planning and input. What
+    # the input needs is checked instead: the click target, or the same window in front.
+    before = replace(observation(), foreground_rect=Bounds(-100, 0, 100, 100))
+    feed = _painted_full(before, [(px, py) for px in range(50, 100) for py in range(50, 100)])  # 25%
+    typing = {"op": "text", "text": "kla.example.com"}
+    details = {}
+    assert scene_matches(before, feed, {"op": "click", "x": 10, "y": 10}, diagnostics=details)
+    assert details["reason"] == "target_unchanged"
+    assert scene_matches(before, feed, typing)
+    assert not scene_matches(before, feed, {"op": "click", "x": 75, "y": 75})  # Target changed.
+    other = replace(feed, foreground=88)
+    assert not scene_matches(before, other, typing)  # Another window came to the front.
+    moved = replace(feed, foreground_rect=Bounds(-90, 0, 90, 100))
+    assert not scene_matches(before, moved, typing)

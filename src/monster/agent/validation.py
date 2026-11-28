@@ -173,13 +173,16 @@ def needs_human_approval(decision, instruction=""):
     return approval_reason(decision, instruction) is not None
 
 
-def prepare_action(action, observation, *, allow_window_close=False, allow_terminal_window=False):
+def prepare_action(action, observation, *, allow_window_close=False, allow_terminal_window=False,
+                   enforce=True):
+    """Convert to physical pixels; with enforce=False the content and shortcut policies are
+    skipped (the action must still be well-formed and on a real display)."""
     action = validate_action(
         action, [Bounds(0, 0, observation.bounds.width, observation.bounds.height)]
     )
     if action.get("op") in {"text", "press", "chord"} and not observation.foreground:
         raise ValueError("Keyboard actions require a captured foreground window.")
-    if action.get("op") == "text":
+    if action.get("op") == "text" and enforce:
         text = action.get("text", "")
         if re.search(
             r"(?i)(powershell|\bcmd\b|\bpwsh\b|javascript:|data:|https?://|\.exe\b|\brm\s+-|\bsudo\b)",
@@ -190,9 +193,9 @@ def prepare_action(action, observation, *, allow_window_close=False, allow_termi
             )
     if action.get("op") == "press" and action.get("key") in MODIFIERS - {"WIN"}:
         raise ValueError("A modifier alone is not a shortcut; provide a complete chord.")
-    if action.get("op") == "press" and action.get("key") == "DELETE":
+    if action.get("op") == "press" and action.get("key") == "DELETE" and enforce:
         raise ValueError("Delete is outside the supervised demo.")
-    if action.get("op") == "chord":
+    if action.get("op") == "chord" and enforce:
         keys = action.get("keys", [])
         if not ((allow_window_close and keys == ["ALT", "F4"])
                 or (allow_terminal_window and keys == NEW_TERMINAL_WINDOW)) and keys not in (
@@ -211,6 +214,11 @@ def prepare_action(action, observation, *, allow_window_close=False, allow_termi
         if xkey in action:
             action[xkey] += observation.bounds.x
             action[ykey] += observation.bounds.y
+    if "path" in action:
+        action["path"] = [[x + observation.bounds.x, y + observation.bounds.y]
+                          for x, y in action["path"]]
+        # The executor refuses holds near its 2 s watchdog; keep path strokes well inside it.
+        action["duration"] = min(float(action.get("duration", 1.0)), 1.5)
     return validate_action(action, list(observation.displays))
 
 
@@ -224,6 +232,10 @@ def scene_matches(before, after, action, *, diagnostics=None):
         return finish(False, "capture_bounds_changed")
     if before.displays != after.displays:
         return finish(False, "display_geometry_changed")
+    if action == {"op": "press", "key": "WIN"}:
+        # Opening Start does not depend on what is on screen, so activity in the current
+        # window (a streaming chat, a video) must not hold it back.
+        return finish(True, "screen_independent_key")
     if not before.foreground or before.foreground != after.foreground:
         return finish(False, "foreground_changed_or_missing")
     old, new = QImage.fromData(before.png), QImage.fromData(after.png)
@@ -241,6 +253,31 @@ def scene_matches(before, after, action, *, diagnostics=None):
                        abs(action["end_y"] - action["y"]) + 41).intersected(old.rect())
         if old.copy(region) != new.copy(region):
             return finish(False, "drag_path_changed")
+    # Unrelated activity elsewhere (a chat spinner, a clock) must not block the target app.
+    # When both frames know the same foreground window rectangle, compare only that area.
+    region_name = "whole_scene"
+    before_rect = getattr(before, "foreground_rect", None)
+    after_rect = getattr(after, "foreground_rect", None)
+    if before_rect is not None and after_rect is not None:
+        if before_rect != after_rect:
+            return finish(False, "foreground_window_moved")
+        window = QRect(before_rect.x - before.bounds.x, before_rect.y - before.bounds.y,
+                       before_rect.width, before_rect.height).intersected(old.rect())
+        if x is not None and not window.contains(x, y):
+            # The click lands on another window (for example a document behind a busy chat
+            # app): the unchanged target patch above is what matters, not the front window.
+            return finish(True, "target_outside_foreground", patch_checked=True)
+        # Live content inside the target window (a browser's new-tab feed, animated tiles,
+        # a blinking caret) keeps changing between planning and input, by any amount. What
+        # the input depends on is checked instead: the click target patch above, unchanged,
+        # or for keyboard input the same window still in front at the same place.
+        if x is not None:
+            return finish(True, "target_unchanged", patch_checked=True)
+        if action.get("op") in {"text", "press", "chord"}:
+            return finish(True, "same_foreground_window")
+        if window.width() >= 8 and window.height() >= 8:
+            old, new = old.copy(window), new.copy(window)
+            region_name = "foreground_window"
     old = old.scaled(320, 180, Qt.AspectRatioMode.KeepAspectRatio).convertToFormat(
         QImage.Format.Format_RGBA8888
     )
@@ -254,8 +291,9 @@ def scene_matches(before, after, action, *, diagnostics=None):
         if max(abs(a[offset + c] - b[offset + c]) for c in range(3)) > 20:
             changed += 1
             if changed > threshold:
-                return finish(False, "whole_scene_changed", changed_pixels=changed,
+                return finish(False, region_name + "_changed", changed_pixels=changed,
                               sampled_pixels=pixels, allowed_changed_pixels=threshold,
                               count_is_lower_bound=True)
-    return finish(True, "scene_matches", changed_pixels=changed, sampled_pixels=pixels,
+    return finish(True, "scene_matches", region=region_name, changed_pixels=changed,
+                  sampled_pixels=pixels,
                   allowed_changed_pixels=threshold, count_is_lower_bound=False)

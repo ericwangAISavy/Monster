@@ -29,10 +29,24 @@ def action_signature(action):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+# "press WIN, type Slack, press ENTER" or "type Chrome into Start search" launch an app;
+# typing an app name there is navigation, not drafting a message.
+APP_LAUNCH_TYPING = re.compile(
+    # Only right after pressing WIN, so "In Slack, type hi, press ENTER" stays a draft.
+    r"(?i)\bpress\s+(?:the\s+)?win(?:dows)?(?:\s+key)?\s*(?:,|and|then)?\s*(?:,\s*)?"
+    r"type\s+(?:the\s+)?[\w.'-]+(?:\s+[\w.'-]+){0,2}"
+    r"(?=\s*(?:,|and|then)?\s*(?:,\s*)?(?:then\s+)?(?:press|hit)\s+enter\b)"
+    # Or typed explicitly into Start/Search.
+    r"|\btype\s+(?:the\s+)?[\w.'-]+(?:\s+[\w.'-]+){0,2}\s+(?:in|into)\s+(?:the\s+)?"
+    r"(?:windows\s+)?(?:start|search)\b"
+)
+
+
 def draft_only(instruction):
+    text = APP_LAUNCH_TYPING.sub("", instruction)
     return bool(
-        re.search(r"(?i)\b(type|write|draft|prepare)\b", instruction)
-        and re.search(r"(?i)\b(slack|chat|message|msg|reply|email)\b", instruction)
+        re.search(r"(?i)\b(type|write|draft|prepare)\b", text)
+        and re.search(r"(?i)\b(slack|chat|message|msg|reply|email)\b", text)
     )
 
 
@@ -67,17 +81,26 @@ def application_search_query(instruction, action):
         r'([\w .-]{1,80}?)(?=\s+(?:and|then)\b|[,;!?\n]|\.(?:\s|$)|$)',
         instruction, re.IGNORECASE,
     )
-    if match is None:
+    targets = [match.group(1)] if match else []
+    # Planned subtasks phrase launches as steps, e.g. "Press WIN, type Paint, press ENTER
+    # to open the Paint app": accept "to open/launch X" anywhere in the instruction too.
+    targets += re.findall(
+        r'\bto\s+(?:open|launch|start|run)\s+(?:the\s+)?([\w .-]{1,80}?)'
+        r'(?=\s+(?:and|then|app|application|program)\b|[,;!?\n]|\.(?:\s|$)|$)',
+        instruction, re.IGNORECASE)
+    if not targets:
         return None
-    target = re.sub(r'\s+(?:app|application|program)$', '', match.group(1).strip(), flags=re.IGNORECASE)
     normalize = lambda text: ' '.join(unicodedata.normalize('NFC', text).casefold().split())
     aliases = {'painter': 'paint', 'notepade': 'notepad'}
-    wanted = normalize(target)
     query = action.get('text', '')
     if type(query) is not str or not 1 <= len(query) <= 80:
         return None
-    if aliases.get(wanted, wanted) == aliases.get(normalize(query), normalize(query)):
-        return query
+    asked = aliases.get(normalize(query), normalize(query))
+    for target in targets:
+        wanted = normalize(re.sub(r'\s+(?:app|application|program)$', '', target.strip(),
+                                  flags=re.IGNORECASE))
+        if aliases.get(wanted, wanted) == asked:
+            return query
     return None
 
 

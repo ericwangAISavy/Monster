@@ -12,10 +12,12 @@ ACTION_SCHEMA = {
         {
             "type": "object",
             "properties": {"op": {"const": op}, **properties},
-            "required": ["op", *properties],
+            "required": ["op", *(name for name in properties if name not in optional)],
             "additionalProperties": False,
         }
-        for op, properties in [
+        for op, properties, optional in [
+            (op, properties, {"path_1000"} if op == "drag" else set())
+            for op, properties in [
             ("move", {"x_1000": {"type": "integer", "minimum": 0, "maximum": 1000},
                       "y_1000": {"type": "integer", "minimum": 0, "maximum": 1000}}),
             (
@@ -32,7 +34,8 @@ ACTION_SCHEMA = {
                 {
                     "x_1000": {"type": "integer", "minimum": 0, "maximum": 1000},
                     "y_1000": {"type": "integer", "minimum": 0, "maximum": 1000},
-                    "delta": {"type": "integer", "minimum": -1200, "maximum": 1200},
+                    "delta": {"type": "integer", "minimum": -1200, "maximum": 1200,
+                              "description": "Wheel amount: NEGATIVE scrolls down, positive scrolls up; 120 = one notch."},
                     "horizontal": {"type": "boolean"},
                 },
             ),
@@ -43,6 +46,12 @@ ACTION_SCHEMA = {
                 "end_y_1000": {"type": "integer", "minimum": 0, "maximum": 1000},
                 "button": {"const": "left"},
                 "duration": {"type": "number", "minimum": 0.05, "maximum": 2.0},
+                "path_1000": {
+                    "type": "array", "minItems": 1, "maxItems": 24,
+                    "description": "Optional points between start and end, for curves and circles.",
+                    "items": {"type": "array", "minItems": 2, "maxItems": 2,
+                              "items": {"type": "integer", "minimum": 0, "maximum": 1000}},
+                },
             }),
             ("text", {"text": {"type": "string", "minLength": 1, "maxLength": 2000}}),
             ("press", {"key": {"enum": [key for key in KEYS if key != "DELETE" and key not in MODIFIERS - {"WIN"}]}}),
@@ -66,8 +75,25 @@ ACTION_SCHEMA = {
                 },
             ),
             ("screenshot", {}),
-        ]
+        ]]
     ]
+}
+PREVIOUS_STEP = {
+    "type": "object",
+    "description": "Only when asked: did the previous action visibly achieve its expected result?",
+    "properties": {
+        "status": {"enum": ["succeeded", "failed", "uncertain"]},
+        "evidence": {"type": "string", "minLength": 1, "maxLength": 300},
+    },
+    "required": ["status", "evidence"],
+    "additionalProperties": False,
+}
+FOLLOW_UPS = {
+    "type": "array", "maxItems": 3,
+    "description": "Optional keyboard steps (text, press, chord) to run right after the action, "
+                   "for a sure sequence such as WIN, then type an app name, then ENTER.",
+    "items": {"oneOf": [v for v in ACTION_SCHEMA["oneOf"]
+                        if v["properties"]["op"]["const"] in {"text", "press", "chord"}]},
 }
 DECISION_SCHEMA = {
     "oneOf": [
@@ -79,6 +105,8 @@ DECISION_SCHEMA = {
                 "action": ACTION_SCHEMA,
                 "risk": {"enum": ["routine", "sensitive", "uncertain"]},
                 "expected_result": {"type": "string", "minLength": 1, "maxLength": 300},
+                "previous_step": PREVIOUS_STEP,
+                "then": FOLLOW_UPS,
             },
             "required": ["kind", "summary", "action", "risk", "expected_result"],
             "additionalProperties": False,
@@ -87,7 +115,8 @@ DECISION_SCHEMA = {
             "type": "object",
             "properties": {
                 "kind": {"enum": ["complete", "clarify", "unable"]},
-                "summary": {"type": "string", "minLength": 1, "maxLength": 300},
+                "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
+                "previous_step": PREVIOUS_STEP,
             },
             "required": ["kind", "summary"],
             "additionalProperties": False,
@@ -99,6 +128,7 @@ DECISION_SCHEMA = {
 def decision_schema_for_draft():
     """Constrain generation as well as enforcing draft policy at dispatch."""
     schema = deepcopy(DECISION_SCHEMA)
+    schema["oneOf"][0]["properties"].pop("then", None)  # Drafts never batch steps.
     variants = schema["oneOf"][0]["properties"]["action"]["oneOf"]
     variants[:] = [v for v in variants if v["properties"]["op"]["const"] not in {"press", "drag"}]
     for variant in variants:
@@ -112,8 +142,18 @@ def decision_schema_for_draft():
     return schema
 
 
-def decision_schema_for_navigation(instruction):
+def decision_schema_for_navigation(instruction, enforce=True):
     schema = deepcopy(DECISION_SCHEMA)
+    if not enforce:
+        # Policies off: any single key (Delete included) and any well-formed chord.
+        for variant in schema["oneOf"][0]["properties"]["action"]["oneOf"]:
+            op = variant["properties"]["op"]["const"]
+            if op == "press":
+                variant["properties"]["key"]["enum"] = [k for k in KEYS if k not in MODIFIERS - {"WIN"}]
+            elif op == "chord":
+                variant["properties"]["keys"] = {
+                    "type": "array", "minItems": 2, "maxItems": 4, "items": {"enum": sorted(KEYS)},
+                    "description": "Modifiers first (CTRL, ALT, SHIFT, WIN), then one key."}
     if terminal_window_requested(instruction):
         for variant in schema["oneOf"][0]["properties"]["action"]["oneOf"]:
             if variant["properties"]["op"]["const"] == "chord":
@@ -134,10 +174,18 @@ def parse_decision(value, width: int, height: int, *, coordinate_space="image_pi
     ):
         raise ProviderError("Model returned an invalid decision.")
     summary = value.get("summary")
-    if type(summary) is not str or not 1 <= len(summary.strip()) <= 300:
+    if type(summary) is not str or not summary.strip():
         raise ProviderError("Model returned an invalid summary.")
+    # A final report can carry the information the task asked for; a step summary is only
+    # a label, so an over-long one is shortened rather than costing a whole planning call.
+    limit = 300 if value["kind"] == "action" else 1200
+    if len(summary.strip()) > limit:
+        if value["kind"] != "action":
+            raise ProviderError("Model returned an invalid summary.")
+        summary = summary.strip()[:limit - 1].rstrip() + "…"
     required = {"kind", "summary", "action"} if value["kind"] == "action" else {"kind", "summary"}
-    allowed = required | {"risk", "expected_result"} if value["kind"] == "action" else required
+    allowed = ((required | {"risk", "expected_result", "then"}) if value["kind"] == "action"
+               else required) | {"previous_step"}
     if not required <= set(value) or set(value) - allowed:
         raise ProviderError("Model decision contains missing or unknown fields.")
     risk = value.get("risk")
@@ -169,6 +217,14 @@ def parse_decision(value, width: int, height: int, *, coordinate_space="image_pi
                 coordinates = {"x_1000": ("x", width), "y_1000": ("y", height)}
                 if action["op"] == "drag":
                     coordinates.update(end_x_1000=("end_x", width), end_y_1000=("end_y", height))
+                    path = action.get("path_1000")
+                    if path is not None and (
+                        type(path) is not list or not 1 <= len(path) <= 24
+                        or any(type(p) is not list or len(p) != 2
+                               or any(type(v) is not int or not 0 <= v <= 1000 for v in p)
+                               for p in path)):
+                        raise ProviderError("Model action failed validation: path_1000 needs "
+                                            "1-24 [x, y] integer pairs in [0,1000].")
                 if any(key in action for key in ("x", "y", "end_x", "end_y")) or any(
                     type(action.get(key)) is not int or not 0 <= action[key] <= 1000
                     for key in coordinates
@@ -185,6 +241,9 @@ def parse_decision(value, width: int, height: int, *, coordinate_space="image_pi
                 action = dict(action)
                 for source, (target, extent) in coordinates.items():
                     action[target] = round(action.pop(source) * (extent - 1) / 1000)
+                if "path_1000" in action:
+                    action["path"] = [[round(x * (width - 1) / 1000), round(y * (height - 1) / 1000)]
+                                      for x, y in action.pop("path_1000")]
             try:
                 validate_action(action, [Bounds(0, 0, width, height)])
             except (ValueError, TypeError):
@@ -193,4 +252,26 @@ def parse_decision(value, width: int, height: int, *, coordinate_space="image_pi
                 ) from None
     elif value["kind"] == "action":
         raise ProviderError("Action decision requires an action.")
-    return Decision(value["kind"], summary.strip(), action, risk, expected, coordinate_source)
+    previous = value.get("previous_step")
+    if previous is not None and (
+        type(previous) is not dict or set(previous) != {"status", "evidence"}
+        or previous.get("status") not in {"succeeded", "failed", "uncertain"}
+        or type(previous.get("evidence")) is not str
+        or not 1 <= len(previous["evidence"].strip()) <= 300
+    ):
+        previous = None  # A malformed self-check falls back to the independent check.
+    then = ()
+    if value["kind"] == "action" and value.get("then"):
+        steps = value["then"]
+        try:
+            if type(steps) is not list or len(steps) > 3:
+                raise ValueError
+            for step in steps:
+                if type(step) is not dict or step.get("op") not in {"text", "press", "chord"}:
+                    raise ValueError
+                validate_action(step, [Bounds(0, 0, width, height)])
+            then = tuple(dict(step) for step in steps)
+        except (ValueError, TypeError):
+            then = ()  # A bad follow-up list is dropped; the first action still stands.
+    return Decision(value["kind"], summary.strip(), action, risk, expected, coordinate_source,
+                    previous, then)
