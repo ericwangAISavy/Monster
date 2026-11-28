@@ -7,7 +7,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-
 PROVIDERS = {
     "router": "Auto: Ollama first, Claude Haiku when needed",
     "ollama": "Ollama (local / LAN model)",

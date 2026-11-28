@@ -24,10 +24,9 @@ from PySide6.QtWidgets import (
 )
 
 from monster.agent.diagnostics import RUNTIME
-from monster.providers.config import OllamaConfig
-from monster.providers.jobs import ProviderJobs
 from monster.providers.claude_code import provider_for
-from monster.providers.config import CLAUDE_MODELS, PROVIDERS
+from monster.providers.config import CLAUDE_MODELS, PROVIDERS, OllamaConfig
+from monster.providers.jobs import ProviderJobs
 from monster.providers.ollama import PROBE_STAGES, OllamaProvider
 
 

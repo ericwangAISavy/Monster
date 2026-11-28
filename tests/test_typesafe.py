@@ -9,8 +9,8 @@ import httpx
 import pytest
 
 from monster.providers.base import ProviderError, Verification
-from monster.providers.router import Health, RoutingProvider, Spend
 from monster.providers.config import OllamaConfig
+from monster.providers.router import Health, RoutingProvider, Spend
 from monster.providers.typesafe import TypeSafeProvider, verdict
 
 
@@ -56,7 +56,7 @@ def test_verify_action_sends_one_request_with_the_screen_and_questions():
     assert set(body["questions"]) == {"main", "human_check", "error_shown"}
     assert body["state"]["screen"] == "screen-image" and body["assets"]["screen-image"]["format"] == "png"
     assert "The Sign In form is open" in body["questions"]["main"]["instructions"]
-    cost = [d for e, d in events if e == "provider_model_response"][0]["cost_usd"]
+    cost = next(d for e, d in events if e == "provider_model_response")["cost_usd"]
     assert cost == pytest.approx(1000 * 0.042 / 1_000_000)
 
 

@@ -17,6 +17,7 @@ import atexit
 import base64
 import glob
 import json
+import logging
 import os
 import re
 import secrets
@@ -43,6 +44,9 @@ JSON_REPLY = (
     "\n\nReply with ONLY one JSON object, no prose and no code fence, that is valid "
     "against this JSON Schema:\n{schema}"
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def find_cli():
@@ -123,7 +127,7 @@ def shrink_image(png):
         if saved and data.size():
             return bytes(data), "image/jpeg"
     except Exception:  # noqa: BLE001 - Any imaging problem just sends the original.
-        pass
+        logger.debug("Could not compress the image. Using the original PNG.")
     return png, "image/png"
 
 
@@ -362,7 +366,7 @@ class ClaudeCodeProvider(OllamaProvider):
         try:
             code, out, _ = await self.runner(
                 argv, (json.dumps(message) + "\n").encode("utf-8"), self.config.timeout)
-        except (TimeoutError, asyncio.TimeoutError):
+        except TimeoutError:
             raise ProviderError("Claude Code timed out; increase the request timeout or retry.") from None
         except OSError:
             raise ProviderError("Could not start the Claude Code CLI.") from None
@@ -517,7 +521,7 @@ class ClaudeCodeProvider(OllamaProvider):
         cli = self._cli()
         try:
             code, out, _ = await self.runner([cli, "--version"], b"", 30)
-        except (TimeoutError, asyncio.TimeoutError, OSError):
+        except (TimeoutError, OSError):
             raise ProviderError("Claude Code CLI did not start.") from None
         version = out.decode("utf-8", "replace").strip().splitlines()[0][:100] if out else ""
         if code != 0 or not version:

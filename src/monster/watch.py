@@ -109,11 +109,19 @@ class Formatter:
             self.model_s[role] = self.model_s.get(role, 0) + took
             self.calls[role] = self.calls.get(role, 0) + 1
             reason = "" if d.get("reason") == "primary" else f" ({d.get('reason')})"
-            return [f"{s}{BLUE}  ⚙ {role:<11} {model:<8} {took:4.1f}s{reason}{RESET}"
-                    f"{DIM}  today ${d.get('spent_today_usd', 0):.3f}{RESET}"]
+            return [
+                (
+                    f"{s}{BLUE}  ⚙ {role:<11} {model:<8} {took:4.1f}s{reason}{RESET}"
+                    f"{DIM}  today ${d.get('spent_today_usd', 0):.3f}{RESET}"
+                )
+            ]
         if kind == "model_route_failed":
-            return [f"{s}{YELLOW}  ⚙ {d.get('role')} {d.get('model')} failed after "
-                    f"{d.get('elapsed_s', 0):.1f}s: {short(c.get('error'), 120)}{RESET}"]
+            return [
+                (
+                    f"{s}{YELLOW}  ⚙ {d.get('role')} {d.get('model')} failed after "
+                    f"{d.get('elapsed_s', 0):.1f}s: {short(c.get('error'), 120)}{RESET}"
+                )
+            ]
         if kind == "model_route_unsettled":
             return [f"{s}{YELLOW}  ⚙ jev unsettled ({short(c.get('evidence'), 80)}) → next model{RESET}"]
         if kind == "provider_model_response":
@@ -180,9 +188,13 @@ class Formatter:
             color = GREEN if status in {"completed", "succeeded", "done"} else RED
             total = sum(self.model_s.values())
             calls = ", ".join(f"{r} {n}× {self.model_s[r]:.0f}s" for r, n in self.calls.items())
-            return [f"{s}{BOLD}{color}■ {status}{RESET}  {short(c.get('reason'), 300)}",
+            return [
+                f"{s}{BOLD}{color}■ {status}{RESET}  {short(c.get('reason'), 300)}",
+                (
                     f"{' ' * 9}  {DIM}elapsed {e.get('elapsed_s', 0):.0f}s · model time {total:.0f}s "
-                    f"({calls}) · task cost ${self.cost:.4f}{RESET}"]
+                    f"({calls}) · task cost ${self.cost:.4f}{RESET}"
+                ),
+            ]
         if self.verbose:
             return [f"{s}{DIM}  {kind} {short(json.dumps(d, default=str), 140)}{RESET}"]
         return []

@@ -4,9 +4,8 @@ from PySide6.QtCore import Signal
 
 from monster.lifecycle import State, TaskController
 from monster.providers.base import ProviderError
-from monster.providers.jobs import ProviderJobs
 from monster.providers.claude_code import provider_for
-from monster.providers.ollama import OllamaProvider
+from monster.providers.jobs import ProviderJobs
 
 
 class PreviewTaskController(TaskController):

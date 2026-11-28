@@ -116,7 +116,7 @@ def test_unsafe_failure_ends_the_whole_task_without_replanning(qtbot):
 
 
 def test_laptop_approval_reviews_plan_and_final_result_once(qtbot):
-    engine, bridge, _, calls = planned(
+    engine, _bridge, _, _calls = planned(
         [Decision("complete", "A done"), Decision("complete", "B done")],
         [step("Step A"), step("Step B")],
         [{"decision": "done", "summary": "All done", "subtasks": []}], hands_free=False)
@@ -155,7 +155,7 @@ def test_protected_window_input_is_refused_before_dispatch(qtbot):
 
 def test_protected_target_rules():
     names = {1: "code.exe", 2: "chrome.exe"}
-    common = dict(window_at=lambda x, y: 1 if x < 100 else 2, process_name=names.get)
+    common = {"window_at": lambda x, y: 1 if x < 100 else 2, "process_name": names.get}
     assert protected_target({"op": "click", "x": 5, "y": 5}, 2, "open linkedin", **common) == "Visual Studio Code"
     assert protected_target({"op": "click", "x": 500, "y": 5}, 1, "open linkedin", **common) is None
     assert protected_target({"op": "press", "key": "WIN"}, 1, "open linkedin", **common) is None
@@ -205,7 +205,7 @@ def test_planned_launch_steps_are_recognised_as_app_search():
 
 
 def test_window_opened_by_a_click_during_relook_is_verified_not_fatal(qtbot):
-    engine, bridge, model = controller([click(10), Decision("unable", "stop here")])
+    engine, _bridge, model = controller([click(10), Decision("unable", "stop here")])
     engine.config = replace(engine.config, approve_each_step=False, hands_free=True)
     verdicts = iter(["failed", "succeeded"])
 
@@ -231,7 +231,7 @@ def test_drag_subtask_of_a_drawing_goal_needs_no_review(qtbot):
     oval = Decision("action", "Drag oval", {"op": "drag", "x": 30, "y": 30, "end_x": 60, "end_y": 60,
                                             "button": "left", "duration": 0.3},
                     risk="routine", expected_result="Oval drawn")
-    engine, bridge, model, calls = planned(
+    engine, bridge, model, _calls = planned(
         [oval, Decision("complete", "Snout drawn")],
         [step("In Paint, select the Ellipse tool and drag a small oval for the snout")],
         [{"decision": "done", "summary": "Pig drawn", "subtasks": []}])

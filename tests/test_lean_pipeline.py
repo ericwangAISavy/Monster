@@ -106,7 +106,7 @@ def test_failed_subtask_returns_to_the_orchestrator_for_a_different_one(qtbot):
 
 
 def test_repeated_subtask_failures_stop_the_task(qtbot):
-    engine, bridge, _, calls = lean(
+    engine, bridge, _, _calls = lean(
         [Decision("unable", "no")] * 4,
         [verdict("next", subtask=f"Try {i}", criterion="x") for i in range(4)] + [verdict("next", subtask="again", criterion="x")])
     failed = []
@@ -120,7 +120,7 @@ def test_repeated_subtask_failures_stop_the_task(qtbot):
 
 
 def test_screen_is_watched_until_it_settles_before_planning(qtbot):
-    engine, bridge, model, _ = lean(
+    engine, _bridge, _model, _ = lean(
         [click(10), Decision("complete", "Done", previous_step=ok())],
         [verdict("next", subtask="Click", criterion="done"), verdict("done", answer="ok")])
     # Orchestrator, plan and pre-input recheck see a white screen; after the click the screen
@@ -149,7 +149,7 @@ def test_saved_settings_default_to_the_lean_pipeline(tmp_path):
 def test_invalid_orchestrator_reply_is_retried_with_a_correction(qtbot):
     from monster.providers.base import ProviderError
 
-    engine, bridge, model, calls = lean(
+    engine, _bridge, model, _calls = lean(
         [Decision("complete", "Page open")],
         [verdict("next", subtask="Open the Bidder management page", criterion="Page visible"),
          verdict("done", answer="Bidder management is open")])
@@ -193,7 +193,7 @@ def test_orchestrator_replies_from_local_models_are_normalised():
 
 
 def test_a_failed_capture_is_retried_before_the_task_fails(qtbot):
-    engine, bridge, _, calls = lean(
+    engine, bridge, _, _calls = lean(
         [click(10), Decision("complete", "Done")],
         [verdict("next", subtask="Click it", criterion="clicked"), verdict("done", evidence="408")])
     engine.capture_requested.disconnect()
@@ -224,7 +224,7 @@ def test_after_an_app_launch_the_new_window_is_awaited(qtbot):
     launch = Decision("action", "Open Edge", {"op": "press", "key": "WIN"}, risk="routine",
                       expected_result="Edge opens", then=({"op": "text", "text": "Edge"},
                                                          {"op": "press", "key": "ENTER"}))
-    engine, bridge, model, _ = lean(
+    engine, _bridge, _model, _ = lean(
         [launch, Decision("complete", "Done", previous_step=ok())],
         [verdict("next", subtask="Open Edge", criterion="Edge open"), verdict("done", answer="ok")])
     # The screen is still for a while after ENTER (old window, foreground 77) before the new
@@ -304,7 +304,7 @@ def jev_lean(decisions, verdicts, answers):
 
 
 def test_jev_ends_a_subtask_without_an_executor_call(qtbot):
-    engine, bridge, model, calls = jev_lean(
+    engine, bridge, _model, calls = jev_lean(
         [click(10)],  # No "complete" decision is needed.
         [verdict("next", subtask="Open the page", criterion="The job page shows Apply"),
          verdict("done", answer="ok")],
@@ -323,7 +323,7 @@ def test_jev_ends_a_subtask_without_an_executor_call(qtbot):
 
 def test_jev_confirms_steps_the_executor_was_unsure_about(qtbot):
     unsure = {"status": "uncertain", "evidence": "not sure"}
-    engine, bridge, model, calls = jev_lean(
+    engine, bridge, _model, _calls = jev_lean(
         [click(10), click(20, previous=unsure), click(30, previous=unsure),
          click(40, previous=unsure), Decision("complete", "Done", previous_step=unsure)],
         [verdict("next", subtask="Fill it", criterion="Form filled"), verdict("done", answer="ok")],
@@ -340,7 +340,7 @@ def test_jev_confirms_steps_the_executor_was_unsure_about(qtbot):
 
 
 def test_jev_can_finish_the_whole_task(qtbot):
-    engine, bridge, model, calls = jev_lean(
+    engine, _bridge, _model, calls = jev_lean(
         [click(10)],
         [verdict("next", subtask="Submit", criterion="Confirmation shown")],  # One orchestrator call.
         [{"criterion": 0.9, "task_done": 0.95, "expected": 0.9, "human_check": 0.0, "error_shown": 0.0}])
@@ -355,7 +355,7 @@ def test_jev_can_finish_the_whole_task(qtbot):
 
 
 def test_without_jev_the_executor_decides_as_before(qtbot):
-    engine, bridge, model, calls = jev_lean(
+    engine, bridge, _model, calls = jev_lean(
         [click(10), Decision("complete", "Done", previous_step=ok())],
         [verdict("next", subtask="Click", criterion="clicked"), verdict("done", answer="ok")],
         [None])  # No key, breaker open or daily limit: judge_screen returns None.
@@ -371,11 +371,10 @@ def test_without_jev_the_executor_decides_as_before(qtbot):
 
 
 def test_an_executor_reply_that_arrives_first_is_used_and_jev_is_dropped(qtbot):
-    engine, bridge, model, calls = jev_lean(
+    engine, _bridge, model, _calls = jev_lean(
         [click(10), Decision("complete", "Done", previous_step=ok())],
         [verdict("next", subtask="Click", criterion="clicked"), verdict("done", answer="ok")],
         [])
-    judge = model.judge_screen
 
     async def slow_judge(*args, **kwargs):
         await asyncio.sleep(1.0)
@@ -395,7 +394,7 @@ def test_an_executor_reply_that_arrives_first_is_used_and_jev_is_dropped(qtbot):
 def test_jev_is_not_asked_after_a_scroll(qtbot):
     scroll = Decision("action", "Scroll", {"op": "scroll", "x": 10, "y": 10, "delta": -480},
                       risk="routine", expected_result="More of the form")
-    engine, bridge, model, calls = jev_lean(
+    engine, _bridge, _model, calls = jev_lean(
         [scroll, click(10, previous=ok()), Decision("complete", "Done", previous_step=ok())],
         [verdict("next", subtask="Fill", criterion="Filled"), verdict("done", answer="ok")],
         [{"criterion": 0.1, "expected": 0.9, "human_check": 0.0, "error_shown": 0.0}])

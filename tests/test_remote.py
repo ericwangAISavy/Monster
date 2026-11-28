@@ -471,7 +471,7 @@ def test_temporary_context_is_stored_and_deleted_when_the_task_succeeds(qtbot, r
 def test_temporary_context_is_kept_for_a_retry_when_the_task_fails(qtbot, remote, monkeypatch):
     from monster.providers.base import Decision
 
-    ui, bridge, engine, started = _start_with_context(
+    ui, bridge, engine, _started = _start_with_context(
         qtbot, remote, monkeypatch, [Decision("unable", "Cannot find the app")],
         context_text="Requirements: payments service")
     bundle = engine.context_bundle_id

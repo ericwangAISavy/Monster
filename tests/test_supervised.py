@@ -777,10 +777,10 @@ def test_initial_pill_focus_handoff_is_explicit_before_task_start(
 ):
     import monster.app as app_module
     import monster.computer.windows as windows_module
-    from monster import native
     from monster.lifecycle import MockTaskController
 
     engine, bridge, _ = controller([])
+    monkeypatch.setattr(app_module.CompanionApp, "register_hotkeys", lambda _self: [])
     ui = app_module.CompanionApp(
         qapp, MockTaskController(), tmp_path / "companion.json", enable_tray=False
     )
@@ -788,9 +788,6 @@ def test_initial_pill_focus_handoff_is_explicit_before_task_start(
     foreground = [int(ui.pill.winId()) if target == "owned" else target]
     restores = []
     starts = []
-
-    class Api:
-        GetForegroundWindow = staticmethod(lambda: foreground[0])
 
     class Windows:
         def restore_foreground(self, target):
@@ -800,11 +797,10 @@ def test_initial_pill_focus_handoff_is_explicit_before_task_start(
                 foreground[0] = target
             return restored
 
-    # Stand in for native focus infrastructure, never target text or UI semantics.
-    monkeypatch.setattr(native, "user32", lambda: Api())
+    # Simulate focus handoffs at the boundary used by the app.
+    monkeypatch.setattr(app_module, "foreground_window", lambda: foreground[0])
     monkeypatch.setattr(windows_module, "WindowsInput", Windows)
     monkeypatch.setattr(app_module, "focus_window", lambda window: foreground.__setitem__(0, 999))
-    monkeypatch.setattr(ui, "register_hotkeys", list)
     real_submit = engine.submit
 
     def submit(instruction):
@@ -2469,8 +2465,8 @@ def test_click_outside_a_busy_front_window_only_needs_its_target_unchanged():
     before = replace(observation(), foreground_rect=front)
     image = QImage(100, 100, QImage.Format.Format_RGB32)
     image.fill(QColor("#ffffff"))
-    for px in range(0, 40):
-        for py in range(0, 100):
+    for px in range(40):
+        for py in range(100):
             image.setPixelColor(px, py, QColor("#000000"))  # The front window changed a lot.
     data = QByteArray()
     buffer = QBuffer(data)

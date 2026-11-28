@@ -29,7 +29,8 @@ class Secrets:
         for placeholder, known in self.values.items():
             if known == value:
                 return placeholder
-        placeholder = "{{password}}" if not self.values else "{{password_%d}}" % (len(self.values) + 1)
+        label = f"password_{len(self.values) + 1}" if self.values else "password"
+        placeholder = "{{" + label + "}}"
         self.values[placeholder] = value
         return placeholder
 

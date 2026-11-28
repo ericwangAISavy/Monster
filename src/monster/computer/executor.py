@@ -1,5 +1,6 @@
 """Serial allowlisted actions with expiring permission and owned-input cleanup."""
 
+import itertools
 import math
 import threading
 import time
@@ -7,7 +8,6 @@ import time
 from monster.agent.diagnostics import exception_evidence
 from monster.computer.contracts import validate_action
 from monster.computer.motion import motion_plan
-
 
 MAX_DRAG_HOLD_S = 1.8  # Below the watchdog's 2 s held-input limit.
 
@@ -19,10 +19,10 @@ def drag_plan(action, geometry):
     if len(points) == 2:
         return motion_plan(points[0], points[1], geometry, action.get("duration", .4))
     total = action.get("duration", 1.0)
-    lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:])]
+    lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in itertools.pairwise(points)]
     span = sum(lengths) or 1.0
     plan, offset = [], 0.0
-    for (a, b), length in zip(zip(points, points[1:]), lengths):
+    for (a, b), length in zip(itertools.pairwise(points), lengths):
         seconds = max(.05, total * length / span)
         for at, point in motion_plan(a, b, geometry, seconds):
             plan.append((offset + at, point))

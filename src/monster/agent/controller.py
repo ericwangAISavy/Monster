@@ -2,12 +2,12 @@
 
 import json
 import re
-from pathlib import Path
 import time
 import uuid
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import asdict, is_dataclass, replace
+from pathlib import Path
 
 from PySide6.QtCore import QTimer, Signal
 
@@ -37,10 +37,9 @@ from monster.agent.validation import (
 )
 from monster.context.secrets import Secrets
 from monster.lifecycle import State, TaskController
-from monster.providers.jobs import ProviderJobs
 from monster.providers.claude_code import provider_for
+from monster.providers.jobs import ProviderJobs
 from monster.providers.ollama import OllamaProvider
-
 
 VERIFY_RETAKES = 1  # Later looks at a failed/uncertain step before accepting it.
 LAUNCH_RETAKES = 2  # App windows can take longer to appear.

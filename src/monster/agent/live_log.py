@@ -6,9 +6,12 @@ appear only as placeholders, as everywhere else models and diagnostics see them.
 """
 
 import json
+import logging
 import threading
 import time
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 MAX_BYTES = 20 * 1024 * 1024  # Rotated to live.1.jsonl beyond this.
 
@@ -41,4 +44,4 @@ def emit(record):
         try:
             sink.write(record)
         except Exception:  # noqa: BLE001 - Never let the live view break a task.
-            pass
+            logger.debug("Could not write a live workflow event.")

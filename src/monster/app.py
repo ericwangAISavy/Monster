@@ -1,6 +1,7 @@
 """Two independent overlay surfaces, with secondary settings in the tray only."""
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
@@ -35,6 +36,8 @@ from monster.ui.control_panel import ControlPanel
 from monster.ui.pill import Pill
 from monster.ui.provider_settings import ProviderSettings
 from monster.ui.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 
 def monster_icon():
@@ -104,12 +107,12 @@ class CompanionApp:
             from monster.providers import router
             router.SPEND = router.Spend(config_path.with_name("paid_spend.json"))
         except Exception:  # noqa: BLE001 - Spending then counts in memory only.
-            pass
+            logger.debug("Using in-memory spending totals.")
         try:
             from monster.agent import live_log
             live_log.SINK = live_log.LiveLog(config_path.with_name("logs") / "live.jsonl")
         except Exception:  # noqa: BLE001 - The live console view is optional.
-            pass
+            logger.debug("Could not initialize the live workflow log.")
         self.context_reaper = QTimer()
         self.context_reaper.setInterval(3600 * 1000)
         self.context_reaper.timeout.connect(

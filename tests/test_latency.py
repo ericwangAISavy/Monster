@@ -58,7 +58,7 @@ def test_planner_check_replaces_the_separate_check_for_routine_steps(qtbot):
 
 def test_inconclusive_planner_check_falls_back_to_independent_check(qtbot):
     unsure = {"status": "uncertain", "evidence": "Cannot tell"}
-    engine, bridge, model, checks, _ = fast(
+    engine, bridge, _model, checks, _ = fast(
         [click(10), click(99, previous=unsure), Decision("complete", "Done")])
     finished = []
     engine.finished.connect(finished.append)
@@ -74,7 +74,7 @@ def test_inconclusive_planner_check_falls_back_to_independent_check(qtbot):
 def test_typing_keeps_the_independent_check(qtbot):
     typing = Decision("action", "Type", {"op": "text", "text": "hi"}, risk="routine",
                       expected_result="hi visible")
-    engine, bridge, _, checks, prompts = fast([typing, Decision("complete", "Done")])
+    engine, _bridge, _, checks, prompts = fast([typing, Decision("complete", "Done")])
     engine.finished.connect(lambda *_: None)
     try:
         engine.submit("search for hi")
@@ -211,7 +211,7 @@ def test_batch_runs_follow_up_keys_with_one_check_at_the_end(qtbot):
 
 
 def test_batch_follow_up_into_a_protected_app_is_refused(qtbot):
-    engine, bridge, model = controller([launch_batch(), Decision("unable", "stop")])
+    engine, bridge, _model = controller([launch_batch(), Decision("unable", "stop")])
     engine.config = replace(engine.config, approve_each_step=False, hands_free=True)
     engine.window_guard = lambda action, fg, task: "Visual Studio Code" if action["op"] == "text" else None
     engine.capture_requested.connect(lambda: engine.observation_ready(observation(), engine.generation))
@@ -227,7 +227,7 @@ def test_batch_follow_up_into_a_protected_app_is_refused(qtbot):
 
 
 def test_batches_are_not_used_with_per_step_approval(qtbot):
-    engine, bridge, model = controller([launch_batch()])
+    engine, _bridge, _model = controller([launch_batch()])
     engine.config = replace(engine.config, approve_each_step=True, hands_free=False)
     questions = []
     engine.approval_requested.connect(lambda rid, text: questions.append(rid))

@@ -56,5 +56,5 @@ def test_files_are_linked_by_default_and_copied_on_request(window, tmp_path):
     assert "linked" in w.documents.item(0).text()
     w.link_mode.setChecked(False)
     w.add_paths([str(resume)])
-    copied = [d for d in store.documents(project_id=project) if not d["linked"]][0]
+    copied = next(d for d in store.documents(project_id=project) if not d["linked"])
     assert copied["path"] != str(resume.resolve())

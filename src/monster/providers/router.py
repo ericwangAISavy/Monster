@@ -277,7 +277,7 @@ class RoutingProvider(OllamaProvider):
     async def judge_screen(self, image, criterion, expected=None, final=None):
         """Jev's screen judgment after an input, or None when Jev is not available (no key,
         breaker open, daily limit): the controller then simply asks the executor."""
-        provider, reason = self._usable("typesafe")
+        provider, _reason = self._usable("typesafe")
         if provider is None:
             return None
         started = time.monotonic()

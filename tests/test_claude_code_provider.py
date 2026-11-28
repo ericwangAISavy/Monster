@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from monster.providers.base import ProviderError
-from monster.providers.claude_code import ClaudeCodeProvider, provider_for, wrap_schema
+from monster.providers.claude_code import ClaudeCodeProvider, provider_for
 from monster.providers.config import OllamaConfig
 from monster.providers.decisions import DECISION_SCHEMA
 from monster.providers.ollama import OllamaProvider

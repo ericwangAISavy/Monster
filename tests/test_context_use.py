@@ -52,7 +52,7 @@ def test_orchestrator_picks_the_project_and_the_executor_gets_exact_values(qtbot
     store.add_text(jane, "resume.txt", "Jane Doe. Phone 555-0100. Email jane@example.com.")
     other = store.create_project("Payment system design")
     store.add_text(other, "reqs.txt", "Payments must be idempotent.")
-    engine, bridge, seen = lean_with_context(
+    engine, _bridge, seen = lean_with_context(
         store,
         [verdict("next", projects=[jane, "no-such-id"], next_subtask="Fill the phone field",
                  success_criterion="Phone filled", context_query="Jane phone number"),
@@ -80,7 +80,7 @@ def test_orchestrator_picks_the_project_and_the_executor_gets_exact_values(qtbot
 def test_temporary_context_and_requested_images_reach_the_executor(qtbot, store):
     bundle = store.create_bundle(text="Requirements: a payment API with a ledger database.",
                                  images=[("architecture.png", b"\x89PNG\r\n\x1a\nfake")])
-    engine, bridge, seen = lean_with_context(
+    engine, _bridge, seen = lean_with_context(
         store,
         [verdict("next", next_subtask="Draw the ledger database box", success_criterion="Box drawn",
                  context_query="ledger database", use_documents=["architecture.png"]),
@@ -102,7 +102,7 @@ def test_temporary_context_and_requested_images_reach_the_executor(qtbot, store)
 
 
 def test_without_context_nothing_extra_is_sent(qtbot, store):
-    engine, bridge, seen = lean_with_context(
+    engine, _bridge, seen = lean_with_context(
         store, [verdict("next", next_subtask="Open Start", success_criterion="Start open"),
                 verdict("done", answer="ok")],
         [Decision("complete", "Start open")])
@@ -121,7 +121,7 @@ def test_large_context_stays_within_the_planning_limits(qtbot, store):
     project = store.create_project("Thomas Dang applications")
     for i in range(6):
         store.add_text(project, f"notes{i}.txt", ("Thomas Dang phone 972 200 8542. " * 60))
-    engine, bridge, seen = lean_with_context(
+    engine, _bridge, seen = lean_with_context(
         store,
         [verdict("next", projects=[project], next_subtask="Write the phone number",
                  success_criterion="Phone written", context_query="Thomas Dang phone"),
@@ -142,7 +142,7 @@ def test_large_context_stays_within_the_planning_limits(qtbot, store):
 def test_upload_paths_reach_the_executor(qtbot, store):
     project = store.create_project("Thomas Dang applications")
     store.add_file(project, "resume.pdf", b"%PDF-1.4 fake")
-    engine, bridge, seen = lean_with_context(
+    engine, _bridge, seen = lean_with_context(
         store,
         [verdict("next", projects=[project], next_subtask="Attach resume.pdf",
                  success_criterion="Resume attached", use_documents=["resume.pdf"]),
@@ -164,7 +164,7 @@ def test_short_answer_sheets_reach_the_orchestrator_and_executor_in_full(qtbot, 
     project = store.create_project("Job Application")
     store.add_text(project, "application_answers.txt",
                    "Gender: Male\nRace / ethnicity: Asian\nVeteran status: I am not a protected veteran")
-    engine, bridge, seen = lean_with_context(
+    engine, _bridge, seen = lean_with_context(
         store,
         [verdict("next", projects=[project], next_subtask="Fill the demographic questions",
                  success_criterion="Demographics filled", context_query="sexual orientation"),

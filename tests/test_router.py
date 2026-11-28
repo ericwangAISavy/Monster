@@ -64,7 +64,7 @@ def test_a_failed_model_falls_through_to_the_next_one():
     r, log = router(local_fail="Ollama request timed out; check model load and server capacity.")
     assert asyncio.run(r.decide("m", "task", b"P", 10, 10)) == "haiku:decide"
     assert [name for name, *_ in log] == ["local", "haiku"]
-    routed = [d for e, d in r.events if e == "model_routed"][0]
+    routed = next(d for e, d in r.events if e == "model_routed")
     assert routed["model"] == "haiku" and routed["reason"] == "fallback"
 
 
@@ -121,7 +121,7 @@ def test_a_slow_local_probe_falls_back_quickly(monkeypatch):
     import monster.providers.router as router_module
 
     monkeypatch.setitem(router_module.QUICK_SECONDS, ("probe", "local"), 0.05)
-    r, log = router()
+    r, _log = router()
 
     class Slow:
         async def probe(self, model):
@@ -129,7 +129,7 @@ def test_a_slow_local_probe_falls_back_quickly(monkeypatch):
 
     r.factories["local"] = lambda: Slow()
     assert asyncio.run(r.probe("m")) == "haiku:probe"
-    failed = [d for e, d in r.events if e == "model_route_failed"][0]
+    failed = next(d for e, d in r.events if e == "model_route_failed")
     assert failed["model"] == "local" and failed["elapsed_s"] < 1
     assert not r.health.available("local")  # A timeout opens the breaker at once.
 
